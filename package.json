@@ -1,0 +1,13 @@
+{
+  "name": "tlab",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Multi-branch shop system for T-Lab Boba: cashier, stock, reports, accounting",
+  "type": "module",
+  "engines": { "node": ">=22.13" },
+  "scripts": {
+    "start": "node --disable-warning=ExperimentalWarning server.js",
+    "demo": "node --disable-warning=ExperimentalWarning demo.js",
+    "test": "node --disable-warning=ExperimentalWarning --test"
+  }
+}

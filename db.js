@@ -1,0 +1,92 @@
+// Database schema and first-run data.
+// Money is stored as whole minor units (piastres/cents); stock in g, ml or pieces.
+import { DatabaseSync } from 'node:sqlite';
+import { mkdirSync } from 'node:fs';
+import { dirname } from 'node:path';
+
+const SCHEMA = `
+CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS branches(id INTEGER PRIMARY KEY, name_en TEXT NOT NULL, name_ar TEXT NOT NULL, active INTEGER NOT NULL DEFAULT 1);
+CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, username TEXT NOT NULL UNIQUE COLLATE NOCASE, name TEXT NOT NULL,
+  pass TEXT NOT NULL, role TEXT NOT NULL CHECK(role IN ('owner','manager','cashier')),
+  branch_id INTEGER REFERENCES branches(id), active INTEGER NOT NULL DEFAULT 1,
+  CHECK(role='owner' OR branch_id IS NOT NULL));
+CREATE TABLE IF NOT EXISTS sessions(token TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id), expires INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS categories(id INTEGER PRIMARY KEY, name_en TEXT NOT NULL, name_ar TEXT NOT NULL, active INTEGER NOT NULL DEFAULT 1);
+CREATE TABLE IF NOT EXISTS ingredients(id INTEGER PRIMARY KEY, name_en TEXT NOT NULL, name_ar TEXT NOT NULL,
+  unit TEXT NOT NULL CHECK(unit IN ('g','ml','pc')), low_level REAL NOT NULL DEFAULT 0, active INTEGER NOT NULL DEFAULT 1);
+CREATE TABLE IF NOT EXISTS products(id INTEGER PRIMARY KEY, category_id INTEGER NOT NULL REFERENCES categories(id),
+  name_en TEXT NOT NULL, name_ar TEXT NOT NULL, active INTEGER NOT NULL DEFAULT 1);
+CREATE TABLE IF NOT EXISTS sizes(id INTEGER PRIMARY KEY, product_id INTEGER NOT NULL REFERENCES products(id),
+  name_en TEXT NOT NULL, name_ar TEXT NOT NULL, price INTEGER NOT NULL, active INTEGER NOT NULL DEFAULT 1);
+CREATE TABLE IF NOT EXISTS recipes(size_id INTEGER NOT NULL REFERENCES sizes(id), ingredient_id INTEGER NOT NULL REFERENCES ingredients(id),
+  qty REAL NOT NULL, PRIMARY KEY(size_id, ingredient_id));
+CREATE TABLE IF NOT EXISTS toppings(id INTEGER PRIMARY KEY, name_en TEXT NOT NULL, name_ar TEXT NOT NULL, price INTEGER NOT NULL,
+  ingredient_id INTEGER REFERENCES ingredients(id), qty REAL NOT NULL DEFAULT 0, active INTEGER NOT NULL DEFAULT 1);
+CREATE TABLE IF NOT EXISTS stock(branch_id INTEGER NOT NULL REFERENCES branches(id), ingredient_id INTEGER NOT NULL REFERENCES ingredients(id),
+  qty REAL NOT NULL DEFAULT 0, avg_cost REAL NOT NULL DEFAULT 0, PRIMARY KEY(branch_id, ingredient_id));
+CREATE TABLE IF NOT EXISTS stock_moves(id INTEGER PRIMARY KEY, branch_id INTEGER NOT NULL REFERENCES branches(id), ingredient_id INTEGER NOT NULL REFERENCES ingredients(id),
+  kind TEXT NOT NULL, qty REAL NOT NULL, value REAL NOT NULL, ref INTEGER, note TEXT, user_id INTEGER NOT NULL REFERENCES users(id), day TEXT NOT NULL, at TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS moves_day ON stock_moves(branch_id, day);
+CREATE TABLE IF NOT EXISTS orders(id INTEGER PRIMARY KEY, client_id TEXT NOT NULL UNIQUE, branch_id INTEGER NOT NULL REFERENCES branches(id), number INTEGER NOT NULL,
+  user_id INTEGER NOT NULL REFERENCES users(id), day TEXT NOT NULL, at TEXT NOT NULL, subtotal INTEGER NOT NULL, discount INTEGER NOT NULL,
+  tax INTEGER NOT NULL, total INTEGER NOT NULL, cogs INTEGER NOT NULL, payment TEXT NOT NULL CHECK(payment IN ('cash','card','wallet')),
+  status TEXT NOT NULL DEFAULT 'paid' CHECK(status IN ('paid','refunded')), refund_note TEXT, refunded_by INTEGER REFERENCES users(id), refunded_at TEXT,
+  UNIQUE(branch_id, day, number));
+CREATE INDEX IF NOT EXISTS orders_day ON orders(day);
+CREATE TABLE IF NOT EXISTS order_items(id INTEGER PRIMARY KEY, order_id INTEGER NOT NULL REFERENCES orders(id), product_id INTEGER NOT NULL REFERENCES products(id),
+  size_id INTEGER NOT NULL REFERENCES sizes(id), name_en TEXT NOT NULL, name_ar TEXT NOT NULL, size_en TEXT NOT NULL, size_ar TEXT NOT NULL,
+  sugar INTEGER NOT NULL, ice TEXT NOT NULL, toppings TEXT NOT NULL, qty INTEGER NOT NULL, unit_price INTEGER NOT NULL, total INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS items_order ON order_items(order_id);
+CREATE TABLE IF NOT EXISTS suppliers(id INTEGER PRIMARY KEY, name TEXT NOT NULL, phone TEXT NOT NULL DEFAULT '', active INTEGER NOT NULL DEFAULT 1);
+CREATE TABLE IF NOT EXISTS purchases(id INTEGER PRIMARY KEY, branch_id INTEGER NOT NULL REFERENCES branches(id), supplier_id INTEGER NOT NULL REFERENCES suppliers(id),
+  invoice_no TEXT NOT NULL DEFAULT '', day TEXT NOT NULL, total INTEGER NOT NULL, voided INTEGER NOT NULL DEFAULT 0, user_id INTEGER NOT NULL REFERENCES users(id));
+CREATE TABLE IF NOT EXISTS purchase_items(purchase_id INTEGER NOT NULL REFERENCES purchases(id), ingredient_id INTEGER NOT NULL REFERENCES ingredients(id), qty REAL NOT NULL, cost INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS payments(id INTEGER PRIMARY KEY, purchase_id INTEGER NOT NULL REFERENCES purchases(id), amount INTEGER NOT NULL, day TEXT NOT NULL, user_id INTEGER NOT NULL REFERENCES users(id));
+CREATE TABLE IF NOT EXISTS expenses(id INTEGER PRIMARY KEY, branch_id INTEGER NOT NULL REFERENCES branches(id), category TEXT NOT NULL, amount INTEGER NOT NULL,
+  day TEXT NOT NULL, note TEXT NOT NULL DEFAULT '', voided INTEGER NOT NULL DEFAULT 0, user_id INTEGER NOT NULL REFERENCES users(id));
+`;
+
+export const DEFAULTS = { shop_name: 'T-Lab Boba', currency: 'EGP', timezone: 'Africa/Cairo', tax_rate: '0', day_start_hour: '0', receipt_note: '' };
+
+export function openDb(file) {
+  if (file !== ':memory:') mkdirSync(dirname(file), { recursive: true });
+  const db = new DatabaseSync(file);
+  db.exec('PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;');
+  db.exec(SCHEMA);
+  const put = db.prepare('INSERT OR IGNORE INTO settings VALUES(?,?)');
+  for (const [k, v] of Object.entries(DEFAULTS)) put.run(k, v);
+  return db;
+}
+
+// Example menu. Names, prices and recipes are placeholders to be edited by the owner.
+export function loadSampleMenu(db) {
+  const add = (sql, ...a) => Number(db.prepare(sql).run(...a).lastInsertRowid);
+  const ing = {};
+  for (const [k, en, ar, unit, low] of [
+    ['black', 'Black tea', 'شاي أسود', 'g', 500], ['green', 'Green tea', 'شاي أخضر', 'g', 500], ['milk', 'Milk', 'حليب', 'ml', 5000],
+    ['sugar', 'Brown sugar syrup', 'شراب السكر البني', 'ml', 1500], ['taro', 'Taro powder', 'بودرة تارو', 'g', 800], ['matcha', 'Matcha powder', 'بودرة ماتشا', 'g', 200],
+    ['mango', 'Mango puree', 'بيوريه مانجو', 'ml', 1500], ['passion', 'Passion fruit syrup', 'شراب باشن فروت', 'ml', 1000],
+    ['pearls', 'Tapioca pearls', 'لؤلؤ التابيوكا', 'g', 2000], ['popping', 'Popping boba', 'بوبينج بوبا', 'g', 1500], ['foam', 'Cheese foam', 'رغوة الجبن', 'ml', 800],
+    ['cupM', 'Cup, medium', 'كوب وسط', 'pc', 100], ['cupL', 'Cup, large', 'كوب كبير', 'pc', 100], ['straw', 'Wide straw', 'شاليموه عريض', 'pc', 200]])
+    ing[k] = add('INSERT INTO ingredients(name_en,name_ar,unit,low_level) VALUES(?,?,?,?)', en, ar, unit, low);
+  const cat = [['Milk tea', 'شاي بالحليب'], ['Fruit tea', 'شاي بالفواكه'], ['Specials', 'مشروبات مميزة']]
+    .map(c => add('INSERT INTO categories(name_en,name_ar) VALUES(?,?)', ...c));
+  for (const [c, en, ar, m, l, r] of [
+    [0, 'Classic milk tea', 'شاي بالحليب كلاسيك', 70, 85, { black: 8, milk: 150, sugar: 25, pearls: 50 }],
+    [0, 'Taro milk tea', 'شاي تارو بالحليب', 80, 95, { taro: 30, milk: 180, sugar: 15, pearls: 50 }],
+    [0, 'Matcha latte', 'ماتشا لاتيه', 90, 105, { matcha: 5, milk: 200, sugar: 20 }],
+    [1, 'Mango green tea', 'شاي أخضر بالمانجو', 75, 90, { green: 6, mango: 60, popping: 40 }],
+    [1, 'Passion fruit tea', 'شاي باشن فروت', 75, 90, { green: 6, passion: 40, popping: 40 }],
+    [2, 'Brown sugar boba milk', 'حليب بوبا بالسكر البني', 85, 100, { milk: 220, sugar: 40, pearls: 60 }],
+    [2, 'Cheese foam black tea', 'شاي أسود برغوة الجبن', 80, 95, { black: 8, sugar: 20, foam: 50 }]]) {
+    const p = add('INSERT INTO products(category_id,name_en,name_ar) VALUES(?,?,?)', cat[c], en, ar);
+    for (const [sen, sar, price, k, cup] of [['Medium', 'وسط', m, 1, 'cupM'], ['Large', 'كبير', l, 1.4, 'cupL']]) {
+      const s = add('INSERT INTO sizes(product_id,name_en,name_ar,price) VALUES(?,?,?,?)', p, sen, sar, price * 100);
+      for (const [i, q] of Object.entries(r)) add('INSERT INTO recipes VALUES(?,?,?)', s, ing[i], Math.round(q * k * 10) / 10);
+      for (const i of [cup, 'straw']) add('INSERT INTO recipes VALUES(?,?,1)', s, ing[i]);
+    }
+  }
+  for (const [en, ar, price, i, q] of [['Extra pearls', 'لؤلؤ إضافي', 15, 'pearls', 40], ['Popping boba', 'بوبينج بوبا', 20, 'popping', 40], ['Cheese foam', 'رغوة الجبن', 25, 'foam', 40]])
+    add('INSERT INTO toppings(name_en,name_ar,price,ingredient_id,qty) VALUES(?,?,?,?,?)', en, ar, price * 100, ing[i], q);
+}

@@ -1,0 +1,402 @@
+import http from 'node:http';
+import { readFile } from 'node:fs/promises';
+import { randomBytes, scryptSync, timingSafeEqual, createHash } from 'node:crypto';
+import { extname, join, dirname } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { openDb, loadSampleMenu, DEFAULTS } from './db.js';
+
+const HERE = dirname(fileURLToPath(import.meta.url));
+const SESSION_MS = 12 * 3600e3;
+const ALL = ['owner', 'manager', 'cashier'], MANAGE = ['owner', 'manager'], OWNER = ['owner'];
+
+class ApiError extends Error { constructor(status, code) { super(code); this.status = status; } }
+const fail = (code, status = 400) => { throw new ApiError(status, code); };
+
+// ---- input checks ----
+const text = (v, max = 100, required = true) => {
+  const s = typeof v === 'string' ? v.trim() : '';
+  if ((required && !s) || s.length > max) fail('invalid_text');
+  return s;
+};
+const int = (v, min = 0, max = 1e10) => (Number.isSafeInteger(v) && v >= min && v <= max ? v : fail('invalid_number'));
+const real = (v, min = 0, max = 1e9) => (typeof v === 'number' && Number.isFinite(v) && v >= min && v <= max ? v : fail('invalid_number'));
+const oneOf = (v, list) => (list.includes(v) ? v : fail('invalid_choice'));
+const list = (v, min = 1, max = 200) => (Array.isArray(v) && v.length >= min && v.length <= max ? v : fail('invalid_list'));
+const flag = v => (v === false || v === 0 ? 0 : 1);
+const date = v => (typeof v === 'string' && /^\d{4}-\d\d-\d\d$/.test(v) && !isNaN(Date.parse(v)) && new Date(v).toISOString().startsWith(v) ? v : fail('invalid_date'));
+
+const hash = pw => { const s = randomBytes(16); return s.toString('hex') + ':' + scryptSync(pw, s, 32).toString('hex'); };
+const DUMMY = hash(randomBytes(8).toString('hex'));
+const verify = (pw, stored) => {
+  const [s, h] = stored.split(':');
+  return timingSafeEqual(scryptSync(pw, Buffer.from(s, 'hex'), 32), Buffer.from(h, 'hex'));
+};
+const password = v => (typeof v === 'string' && v.length >= 8 && v.length <= 200 ? v : fail('weak_password'));
+const digest = t => createHash('sha256').update(t).digest('hex');
+
+export function createApp({ file = ':memory:', secure = false, setupCode = randomBytes(4).toString('hex') } = {}) {
+  const db = openDb(file);
+  const all = (q, ...a) => db.prepare(q).all(...a);
+  const get = (q, ...a) => db.prepare(q).get(...a);
+  const run = (q, ...a) => db.prepare(q).run(...a);
+  const insert = (q, ...a) => Number(run(q, ...a).lastInsertRowid);
+  const exists = (table, id) => get(`SELECT * FROM ${table} WHERE id=?`, int(id, 1)) || fail('not_found', 404);
+  const settings = () => Object.fromEntries(all('SELECT * FROM settings').map(r => [r.key, r.value]));
+  const needsSetup = () => !get('SELECT 1 FROM users LIMIT 1');
+  const attempts = new Map();
+
+  // The trading day follows the shop's time zone; late-night sales can count to the previous day.
+  const today = () => {
+    const s = settings();
+    return new Intl.DateTimeFormat('en-CA', { timeZone: s.timezone, year: 'numeric', month: '2-digit', day: '2-digit' })
+      .format(new Date(Date.now() - Number(s.day_start_hour) * 3600e3));
+  };
+  const pastDay = v => { const d = date(v); return d <= today() ? d : fail('future_date'); };
+
+  // ---- stock ----
+  const stockOf = (b, i) => get('SELECT qty,avg_cost FROM stock WHERE branch_id=? AND ingredient_id=?', b, i) || { qty: 0, avg_cost: 0 };
+  // Apply a movement worth `value` (signed). Incoming goods with their own cost update the weighted average.
+  function move(c, branch, ingredient, kind, qty, { value, ref = null, note = '', day = today() } = {}) {
+    const s = stockOf(branch, ingredient);
+    const q = Math.round((s.qty + qty) * 1000) / 1000;
+    let avg = s.avg_cost;
+    if (value === undefined) value = qty * avg;
+    else if (qty > 0) avg = s.qty > 0 ? (s.qty * avg + value) / (s.qty + qty) : value / qty;
+    else if (q > 0) avg = Math.max(0, (s.qty * avg + value) / q);
+    run('INSERT INTO stock VALUES(?,?,?,?) ON CONFLICT DO UPDATE SET qty=excluded.qty, avg_cost=excluded.avg_cost', branch, ingredient, q, avg);
+    run('INSERT INTO stock_moves(branch_id,ingredient_id,kind,qty,value,ref,note,user_id,day,at) VALUES(?,?,?,?,?,?,?,?,?,?)',
+      branch, ingredient, kind, qty, value, ref, note, c.user.id, day, new Date().toISOString());
+    return value;
+  }
+
+  // ---- branch access: everyone except the owner is locked to their own branch ----
+  const branchFor = (c, id) => {
+    if (c.user.role !== 'owner') return id == null || id === c.user.branch_id ? c.user.branch_id : fail('forbidden', 403);
+    return exists('branches', id).id;
+  };
+  const activeBranch = (c, id) => { const b = branchFor(c, id); return exists('branches', b).active ? b : fail('branch_inactive'); };
+  const branchFilter = c => {
+    const q = c.query.get('branch');
+    if (c.user.role === 'owner' && !q) return { sql: '1=1', args: [] };
+    return { sql: 'branch_id=?', args: [branchFor(c, q ? Number(q) : null)] };
+  };
+  const owned = (c, table, id) => { const r = exists(table, id); branchFor(c, r.branch_id); return r; };
+  const range = c => {
+    const from = date(c.query.get('from')), to = date(c.query.get('to'));
+    return from <= to ? [from, to] : fail('invalid_date');
+  };
+
+  const orderDetail = o => ({
+    ...o, items: all('SELECT * FROM order_items WHERE order_id=?', o.id).map(i => ({ ...i, toppings: JSON.parse(i.toppings) })),
+    ...get('SELECT u.name AS cashier, b.name_en AS branch_en, b.name_ar AS branch_ar FROM users u, branches b WHERE u.id=? AND b.id=?', o.user_id, o.branch_id)
+  });
+
+  // Save a simple row: updates when an id is given, otherwise inserts.
+  function save(table, id, row) {
+    const k = Object.keys(row), v = Object.values(row);
+    if (id == null) return { id: insert(`INSERT INTO ${table}(${k}) VALUES(${k.map(() => '?')})`, ...v) };
+    exists(table, id);
+    run(`UPDATE ${table} SET ${k.map(x => x + '=?')} WHERE id=?`, ...v, id);
+    return { id };
+  }
+  const names = b => ({ name_en: text(b.name_en), name_ar: text(b.name_ar) });
+
+  function login(c, user) {
+    const token = randomBytes(32).toString('base64url');
+    run('DELETE FROM sessions WHERE expires<?', Date.now());
+    run('INSERT INTO sessions VALUES(?,?,?)', digest(token), user.id, Date.now() + SESSION_MS);
+    c.cookie = `sid=${token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${SESSION_MS / 1000}${secure ? '; Secure' : ''}`;
+    return { ok: true };
+  }
+
+  const routes = {
+    'GET /api/status': [null, () => ({ setup: needsSetup(), shop_name: settings().shop_name })],
+    'POST /api/setup': [null, (c, b) => {
+      if (!needsSetup()) fail('already_set_up', 403);
+      throttle(c, 'setup');
+      if (typeof b.code !== 'string' || digest(b.code.trim()) !== digest(setupCode)) fail('wrong_setup_code', 403);
+      insert('INSERT INTO branches(name_en,name_ar) VALUES(?,?)', text(b.branch_en), text(b.branch_ar));
+      const id = insert("INSERT INTO users(username,name,pass,role) VALUES(?,?,?,'owner')", text(b.username, 40), text(b.name), hash(password(b.password)));
+      if (b.sample) loadSampleMenu(db);
+      return login(c, { id });
+    }],
+    'POST /api/login': [null, (c, b) => {
+      const key = throttle(c, String(b.username).toLowerCase().slice(0, 40));
+      const u = get('SELECT * FROM users WHERE username=? AND active=1', String(b.username ?? '').trim());
+      const ok = verify(String(b.password ?? '').slice(0, 200), u?.pass || DUMMY);
+      if (!u || !ok) fail('wrong_login', 401);
+      attempts.delete(key);
+      return login(c, u);
+    }],
+    'POST /api/logout': [ALL, c => { run('DELETE FROM sessions WHERE token=?', c.token); c.cookie = 'sid=; HttpOnly; Path=/; Max-Age=0'; return { ok: true }; }],
+    'POST /api/password': [ALL, (c, b) => {
+      throttle(c, 'pw' + c.user.id);
+      if (!verify(String(b.current ?? '').slice(0, 200), get('SELECT pass FROM users WHERE id=?', c.user.id).pass)) fail('wrong_login');
+      run('UPDATE users SET pass=? WHERE id=?', hash(password(b.password)), c.user.id);
+      run('DELETE FROM sessions WHERE user_id=? AND token<>?', c.user.id, c.token);
+      return { ok: true };
+    }],
+    'GET /api/bootstrap': [ALL, c => {
+      const staff = c.user.role !== 'cashier';
+      const recipes = staff ? Map.groupBy(all('SELECT * FROM recipes'), r => r.size_id) : new Map();
+      const sizes = Map.groupBy(all('SELECT * FROM sizes WHERE active=1 ORDER BY price'), s => s.product_id);
+      return {
+        user: c.user, today: today(), settings: settings(),
+        branches: all('SELECT * FROM branches').filter(b => c.user.role === 'owner' || b.id === c.user.branch_id),
+        categories: all('SELECT * FROM categories'),
+        products: all('SELECT * FROM products').map(p => ({ ...p, sizes: (sizes.get(p.id) || []).map(s => ({ ...s, recipe: recipes.get(s.id) || [] })) })),
+        toppings: all('SELECT * FROM toppings'),
+        ingredients: staff ? all('SELECT * FROM ingredients') : [],
+        suppliers: staff ? all('SELECT * FROM suppliers') : []
+      };
+    }],
+
+    // ---- cashier ----
+    'POST /api/orders': [ALL, (c, b) => {
+      const branch = activeBranch(c, b.branch_id), key = text(b.client_id, 60);
+      const dup = get('SELECT * FROM orders WHERE client_id=?', key);
+      if (dup) { branchFor(c, dup.branch_id); return orderDetail(dup); } // a retry must never charge twice
+      let subtotal = 0;
+      const used = new Map(), use = (i, q) => used.set(i, (used.get(i) || 0) + q);
+      const lines = list(b.items, 1, 100).map(it => {
+        const s = exists('sizes', it.size_id), p = exists('products', s.product_id), qty = int(it.qty, 1, 100);
+        if (!s.active || !p.active) fail('item_unavailable');
+        const tops = [...new Set(list(it.toppings ?? [], 0, 20))].map(id => {
+          const t = exists('toppings', id);
+          if (!t.active) fail('item_unavailable');
+          if (t.ingredient_id) use(t.ingredient_id, t.qty * qty);
+          return { id: t.id, name_en: t.name_en, name_ar: t.name_ar, price: t.price };
+        });
+        for (const r of all('SELECT * FROM recipes WHERE size_id=?', s.id)) use(r.ingredient_id, r.qty * qty);
+        const unit = s.price + tops.reduce((a, t) => a + t.price, 0);
+        subtotal += unit * qty;
+        return [p.id, s.id, p.name_en, p.name_ar, s.name_en, s.name_ar, oneOf(it.sugar, [0, 25, 50, 75, 100]), oneOf(it.ice, ['none', 'less', 'normal']), JSON.stringify(tops), qty, unit, unit * qty];
+      });
+      const discount = int(b.discount ?? 0, 0, subtotal);
+      if (discount && c.user.role === 'cashier') fail('forbidden', 403);
+      const total = subtotal - discount, rate = Number(settings().tax_rate);
+      if (b.expected_total !== undefined && b.expected_total !== total) fail('price_changed', 409);
+      const day = today(), number = get('SELECT COALESCE(MAX(number),0)+1 AS n FROM orders WHERE branch_id=? AND day=?', branch, day).n;
+      const id = insert('INSERT INTO orders(client_id,branch_id,number,user_id,day,at,subtotal,discount,tax,total,cogs,payment) VALUES(?,?,?,?,?,?,?,?,?,?,0,?)',
+        key, branch, number, c.user.id, day, new Date().toISOString(), subtotal, discount, Math.round(total * rate / (100 + rate)), total, oneOf(b.payment, ['cash', 'card', 'wallet']));
+      for (const l of lines) run('INSERT INTO order_items(order_id,product_id,size_id,name_en,name_ar,size_en,size_ar,sugar,ice,toppings,qty,unit_price,total) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)', id, ...l);
+      let cost = 0;
+      for (const [i, q] of used) cost -= move(c, branch, i, 'sale', -q, { ref: id, day });
+      run('UPDATE orders SET cogs=? WHERE id=?', Math.round(cost), id);
+      return orderDetail(get('SELECT * FROM orders WHERE id=?', id));
+    }],
+    'GET /api/orders': [ALL, c => {
+      const f = branchFilter(c), day = date(c.query.get('day'));
+      return all(`SELECT * FROM orders WHERE ${f.sql} AND day=? ORDER BY id DESC`, ...f.args, day).map(orderDetail).map(o => {
+        if (c.user.role === 'cashier') delete o.cogs;
+        return o;
+      });
+    }],
+    'POST /api/orders/refund': [MANAGE, (c, b) => {
+      const o = owned(c, 'orders', b.id);
+      if (o.status !== 'paid') fail('already_refunded');
+      // Unmade drinks return their ingredients; made drinks stay as a cost.
+      if (b.restock) for (const m of all("SELECT * FROM stock_moves WHERE kind='sale' AND ref=?", o.id)) move(c, o.branch_id, m.ingredient_id, 'return', -m.qty, { value: -m.value, ref: o.id });
+      run("UPDATE orders SET status='refunded', refund_note=?, refunded_by=?, refunded_at=?, cogs=? WHERE id=?", text(b.note, 200), c.user.id, new Date().toISOString(), b.restock ? 0 : o.cogs, o.id);
+      return { ok: true };
+    }],
+
+    // ---- stock ----
+    'GET /api/stock': [MANAGE, c => {
+      const b = branchFor(c, c.query.get('branch') ? Number(c.query.get('branch')) : null);
+      return {
+        items: all('SELECT i.*, COALESCE(s.qty,0) AS qty, COALESCE(s.avg_cost,0) AS avg_cost FROM ingredients i LEFT JOIN stock s ON s.ingredient_id=i.id AND s.branch_id=? WHERE i.active=1 OR s.qty<>0 ORDER BY i.id', b),
+        moves: all("SELECT m.*, i.name_en, i.name_ar, i.unit, u.name AS user FROM stock_moves m JOIN ingredients i ON i.id=m.ingredient_id JOIN users u ON u.id=m.user_id WHERE m.branch_id=? AND m.kind<>'sale' ORDER BY m.id DESC LIMIT 50", b)
+      };
+    }],
+    'POST /api/stock/adjust': [MANAGE, (c, b) => {
+      const branch = branchFor(c, b.branch_id), i = exists('ingredients', b.ingredient_id).id, note = text(b.note, 200, false);
+      if (oneOf(b.kind, ['count', 'waste']) === 'count') move(c, branch, i, 'count', real(b.qty) - stockOf(branch, i).qty, { note });
+      else move(c, branch, i, 'waste', -real(b.qty, 0.001), { note });
+      return { ok: true };
+    }],
+    'POST /api/stock/transfer': [OWNER, (c, b) => {
+      const from = activeBranch(c, b.from), to = activeBranch(c, b.to), i = exists('ingredients', b.ingredient_id).id, qty = real(b.qty, 0.001);
+      if (from === to) fail('same_branch');
+      if (stockOf(from, i).qty < qty) fail('not_enough_stock');
+      const value = move(c, from, i, 'transfer', -qty);
+      move(c, to, i, 'transfer', qty, { value: -value });
+      return { ok: true };
+    }],
+
+    // ---- menu (owner) ----
+    'POST /api/categories': [OWNER, (c, b) => save('categories', b.id, { ...names(b), active: flag(b.active) })],
+    'POST /api/ingredients': [OWNER, (c, b) => {
+      if (b.id != null && exists('ingredients', b.id).unit !== b.unit && get('SELECT 1 FROM stock_moves WHERE ingredient_id=?', b.id)) fail('unit_in_use');
+      return save('ingredients', b.id, { ...names(b), unit: oneOf(b.unit, ['g', 'ml', 'pc']), low_level: real(b.low_level), active: flag(b.active) });
+    }],
+    'POST /api/toppings': [OWNER, (c, b) => save('toppings', b.id, { ...names(b), price: int(b.price), ingredient_id: b.ingredient_id ? exists('ingredients', b.ingredient_id).id : null, qty: real(b.qty ?? 0), active: flag(b.active) })],
+    'POST /api/products': [OWNER, (c, b) => {
+      const { id } = save('products', b.id, { ...names(b), category_id: exists('categories', b.category_id).id, active: flag(b.active) });
+      run('UPDATE sizes SET active=0 WHERE product_id=?', id);
+      for (const s of list(b.sizes, 1, 10)) {
+        if (s.id != null && exists('sizes', s.id).product_id !== id) fail('not_found', 404);
+        const sid = save('sizes', s.id, { product_id: id, ...names(s), price: int(s.price), active: 1 }).id;
+        run('DELETE FROM recipes WHERE size_id=?', sid);
+        for (const r of list(s.recipe ?? [], 0, 50)) run('INSERT INTO recipes VALUES(?,?,?) ON CONFLICT DO UPDATE SET qty=qty+excluded.qty', sid, exists('ingredients', r.ingredient_id).id, real(r.qty, 0.001));
+      }
+      return { id };
+    }],
+
+    // ---- accounting ----
+    'POST /api/suppliers': [MANAGE, (c, b) => save('suppliers', b.id, { name: text(b.name), phone: text(b.phone, 40, false), active: flag(b.active) })],
+    'GET /api/purchases': [MANAGE, c => {
+      const f = branchFilter(c), [from, to] = range(c);
+      return all(`SELECT p.*, s.name AS supplier, (SELECT COALESCE(SUM(amount),0) FROM payments WHERE purchase_id=p.id) AS paid
+        FROM purchases p JOIN suppliers s ON s.id=p.supplier_id WHERE ${f.sql} AND (day BETWEEN ? AND ? OR (voided=0 AND p.total>(SELECT COALESCE(SUM(amount),0) FROM payments WHERE purchase_id=p.id))) ORDER BY day DESC, p.id DESC`, ...f.args, from, to)
+        .map(p => ({ ...p, items: all('SELECT pi.*, i.name_en, i.name_ar, i.unit FROM purchase_items pi JOIN ingredients i ON i.id=pi.ingredient_id WHERE purchase_id=?', p.id) }));
+    }],
+    'POST /api/purchases': [MANAGE, (c, b) => {
+      const branch = activeBranch(c, b.branch_id), day = pastDay(b.day);
+      const items = list(b.items).map(i => ({ id: exists('ingredients', i.ingredient_id).id, qty: real(i.qty, 0.001), cost: int(i.cost) }));
+      const total = items.reduce((a, i) => a + i.cost, 0), paid = int(b.paid, 0, total);
+      const id = insert('INSERT INTO purchases(branch_id,supplier_id,invoice_no,day,total,user_id) VALUES(?,?,?,?,?,?)', branch, exists('suppliers', b.supplier_id).id, text(b.invoice_no, 40, false), day, total, c.user.id);
+      for (const i of items) {
+        run('INSERT INTO purchase_items VALUES(?,?,?,?)', id, i.id, i.qty, i.cost);
+        move(c, branch, i.id, 'purchase', i.qty, { value: i.cost, ref: id, day });
+      }
+      if (paid) run('INSERT INTO payments(purchase_id,amount,day,user_id) VALUES(?,?,?,?)', id, paid, day, c.user.id);
+      return { id };
+    }],
+    'POST /api/purchases/pay': [MANAGE, (c, b) => {
+      const p = owned(c, 'purchases', b.id);
+      if (p.voided) fail('already_voided');
+      const paid = get('SELECT COALESCE(SUM(amount),0) AS s FROM payments WHERE purchase_id=?', p.id).s;
+      run('INSERT INTO payments(purchase_id,amount,day,user_id) VALUES(?,?,?,?)', p.id, int(b.amount, 1, p.total - paid), today(), c.user.id);
+      return { ok: true };
+    }],
+    'POST /api/purchases/void': [MANAGE, (c, b) => {
+      const p = owned(c, 'purchases', b.id);
+      if (p.voided) fail('already_voided');
+      for (const i of all('SELECT * FROM purchase_items WHERE purchase_id=?', p.id)) move(c, p.branch_id, i.ingredient_id, 'void', -i.qty, { value: -i.cost, ref: p.id });
+      run('UPDATE purchases SET voided=1 WHERE id=?', p.id);
+      return { ok: true };
+    }],
+    'GET /api/expenses': [MANAGE, c => {
+      const f = branchFilter(c);
+      return all(`SELECT e.*, u.name AS user FROM expenses e JOIN users u ON u.id=e.user_id WHERE ${f.sql.replace('branch_id', 'e.branch_id')} AND day BETWEEN ? AND ? ORDER BY day DESC, e.id DESC`, ...f.args, ...range(c));
+    }],
+    'POST /api/expenses': [MANAGE, (c, b) => ({
+      id: insert('INSERT INTO expenses(branch_id,category,amount,day,note,user_id) VALUES(?,?,?,?,?,?)', activeBranch(c, b.branch_id),
+        oneOf(b.category, ['rent', 'salaries', 'utilities', 'marketing', 'maintenance', 'other']), int(b.amount, 1), pastDay(b.day), text(b.note, 200, false), c.user.id)
+    })],
+    'POST /api/expenses/void': [MANAGE, (c, b) => { run('UPDATE expenses SET voided=1 WHERE id=?', owned(c, 'expenses', b.id).id); return { ok: true }; }],
+
+    // ---- reports ----
+    'GET /api/report': [MANAGE, c => {
+      const f = branchFilter(c), a = [...f.args, ...range(c)], w = `${f.sql} AND day BETWEEN ? AND ?`;
+      const t = get(`SELECT COALESCE(SUM(total) FILTER(WHERE status='paid'),0) AS sales, COALESCE(SUM(tax) FILTER(WHERE status='paid'),0) AS tax,
+        COALESCE(SUM(discount) FILTER(WHERE status='paid'),0) AS discounts, COUNT(*) FILTER(WHERE status='paid') AS orders,
+        COALESCE(SUM(total) FILTER(WHERE status='refunded'),0) AS refunds, COALESCE(SUM(cogs),0) AS cogs FROM orders WHERE ${w}`, ...a);
+      const expenses = all(`SELECT category, SUM(amount) AS total FROM expenses WHERE ${w} AND voided=0 GROUP BY category ORDER BY total DESC`, ...a);
+      const losses = Math.round(-get(`SELECT COALESCE(SUM(value),0) AS v FROM stock_moves WHERE ${w} AND kind IN ('waste','count')`, ...a).v);
+      const net = t.sales - t.tax, spent = expenses.reduce((s, e) => s + e.total, 0);
+      return {
+        ...t, net, losses, expenses, expenses_total: spent, gross_profit: net - t.cogs, profit: net - t.cogs - losses - spent,
+        days: all(`SELECT day, SUM(total) AS total, COUNT(*) AS orders FROM orders WHERE ${w} AND status='paid' GROUP BY day ORDER BY day`, ...a),
+        products: all(`SELECT product_id, MAX(i.name_en) AS name_en, MAX(i.name_ar) AS name_ar, SUM(i.qty) AS qty, SUM(i.total) AS total FROM order_items i JOIN orders o ON o.id=i.order_id WHERE ${w} AND status='paid' GROUP BY product_id ORDER BY qty DESC LIMIT 10`, ...a),
+        payments: all(`SELECT payment, SUM(total) AS total, COUNT(*) AS orders FROM orders WHERE ${w} AND status='paid' GROUP BY payment ORDER BY total DESC`, ...a),
+        branches: all(`SELECT branch_id, SUM(total) AS total, COUNT(*) AS orders FROM orders WHERE ${w} AND status='paid' GROUP BY branch_id ORDER BY total DESC`, ...a),
+        payable: get(`SELECT COALESCE(SUM(p.total-(SELECT COALESCE(SUM(amount),0) FROM payments WHERE purchase_id=p.id)),0) AS v FROM purchases p WHERE ${f.sql} AND voided=0`, ...f.args).v
+      };
+    }],
+
+    // ---- administration (owner) ----
+    'POST /api/branches': [OWNER, (c, b) => save('branches', b.id, { ...names(b), active: flag(b.active) })],
+    'GET /api/users': [OWNER, () => all('SELECT id,username,name,role,branch_id,active FROM users')],
+    'POST /api/users': [OWNER, (c, b) => {
+      const role = oneOf(b.role, ALL), active = flag(b.active);
+      if (b.id === c.user.id && (role !== 'owner' || !active)) fail('cannot_demote_self');
+      const username = text(b.username, 40);
+      if (get('SELECT 1 FROM users WHERE username=? AND id<>?', username, b.id ?? 0)) fail('username_taken');
+      const row = { username, name: text(b.name), role, branch_id: role === 'owner' ? null : exists('branches', b.branch_id).id, active };
+      if (b.id == null || b.password) row.pass = hash(password(b.password));
+      const r = save('users', b.id, row);
+      if (b.id != null && b.id !== c.user.id && (row.pass || !active)) run('DELETE FROM sessions WHERE user_id=?', b.id);
+      return r;
+    }],
+    'POST /api/settings': [OWNER, (c, b) => {
+      const s = { shop_name: text(b.shop_name), currency: text(b.currency, 5), timezone: text(b.timezone, 60), tax_rate: String(real(b.tax_rate, 0, 100)), day_start_hour: String(int(b.day_start_hour, 0, 12)), receipt_note: text(b.receipt_note, 200, false) };
+      try { new Intl.DateTimeFormat('en', { timeZone: s.timezone }); } catch { fail('invalid_timezone'); }
+      for (const k of Object.keys(DEFAULTS)) run('UPDATE settings SET value=? WHERE key=?', s[k], k);
+      return { ok: true };
+    }]
+  };
+
+  // At most 10 tries per 15 minutes for each address and account.
+  function throttle(c, name) {
+    const key = c.ip + '|' + name, now = Date.now();
+    if (attempts.size > 5000) for (const [k, v] of attempts) if (v.until < now) attempts.delete(k);
+    let a = attempts.get(key);
+    if (!a || a.until < now) attempts.set(key, a = { n: 0, until: now + 15 * 60e3 });
+    if (++a.n > 10) fail('too_many_attempts', 429);
+    return key;
+  }
+
+  async function body(req) {
+    if (!/^application\/json\b/.test(req.headers['content-type'] || '')) fail('json_required', 415);
+    const parts = []; let n = 0;
+    for await (const p of req) { if ((n += p.length) > 200_000) fail('too_large', 413); parts.push(p); }
+    try { const v = JSON.parse(Buffer.concat(parts).toString()); if (v && typeof v === 'object' && !Array.isArray(v)) return v; } catch { }
+    fail('invalid_json');
+  }
+
+  async function api(req, res, url) {
+    const c = { query: url.searchParams, ip: req.socket.remoteAddress };
+    let status = 200, out;
+    try {
+      const route = routes[`${req.method} ${url.pathname}`] || fail('not_found', 404);
+      const b = req.method === 'POST' ? await body(req) : null;
+      const raw = /(?:^|;\s*)sid=([\w-]+)/.exec(req.headers.cookie || '')?.[1];
+      if (raw) {
+        c.token = digest(raw);
+        c.user = get('SELECT u.id,u.username,u.name,u.role,u.branch_id FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token=? AND s.expires>? AND u.active=1', c.token, Date.now());
+      }
+      if (route[0] && !c.user) fail('login_required', 401);
+      if (route[0] && !route[0].includes(c.user.role)) fail('forbidden', 403);
+      // Handlers are synchronous, so each write is one uninterrupted transaction.
+      if (b) {
+        db.exec('BEGIN IMMEDIATE');
+        try { out = route[1](c, b); db.exec('COMMIT'); } catch (e) { db.exec('ROLLBACK'); throw e; }
+      } else out = route[1](c);
+    } catch (e) {
+      if (!(e instanceof ApiError)) console.error(e);
+      status = e instanceof ApiError ? e.status : 500;
+      out = { error: e instanceof ApiError ? e.message : 'server_error' };
+    }
+    const h = { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' };
+    if (c.cookie && status === 200) h['set-cookie'] = c.cookie;
+    res.writeHead(status, h).end(JSON.stringify(out));
+  }
+
+  const TYPES = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml' };
+  const FILES = new Set(['index.html', 'app.js', 'i18n.js', 'style.css', 'icon.svg']);
+  const server = http.createServer(async (req, res) => {
+    try {
+      res.setHeader('x-content-type-options', 'nosniff');
+      res.setHeader('referrer-policy', 'same-origin');
+      res.setHeader('content-security-policy', "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'");
+      const url = new URL(req.url, 'http://x');
+      if (url.pathname.startsWith('/api/')) return await api(req, res, url);
+      const name = url.pathname === '/' ? 'index.html' : url.pathname.slice(1);
+      if (req.method !== 'GET' || !FILES.has(name)) return res.writeHead(404).end('Not found');
+      const data = await readFile(join(HERE, 'public', name));
+      res.writeHead(200, { 'content-type': TYPES[extname(name)] + '; charset=utf-8', 'cache-control': 'no-cache' }).end(data);
+    } catch (e) { console.error(e); if (!res.headersSent) res.writeHead(400); res.end(); }
+  });
+  return { server, db, setupCode, needsSetup };
+}
+
+if (process.argv[1] === fileURLToPath(import.meta.url)) {
+  const app = createApp({ file: process.env.DB_FILE || join(HERE, 'data', 'tlab.db'), secure: process.env.HTTPS === '1' });
+  const port = Number(process.env.PORT || 3000), host = process.env.HOST || '127.0.0.1';
+  app.server.listen(port, host, () => {
+    console.log(`T-Lab is running at http://${host}:${port}`);
+    if (app.needsSetup()) console.log(`First run. Setup code: ${app.setupCode}`);
+  });
+}

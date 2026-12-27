@@ -1,1 +1,55 @@
 # Tlab
+
+Shop system for T-Lab Boba, in Arabic and English, for several branches: cashier, orders, stock with recipes, purchases, expenses and reports.
+
+It needs only [Node.js](https://nodejs.org) 22.13 or newer. There are no packages to install.
+
+## Try it with made-up data
+
+```bash
+npm run demo
+```
+
+Open http://127.0.0.1:3000. The window shows the usernames and password. Demo data is separate and is recreated each time.
+
+## Start for real
+
+```bash
+npm start
+```
+
+Open http://127.0.0.1:3000 and enter the setup code shown in the window to create the owner account. The example menu's prices and recipes are placeholders: replace them under Menu.
+
+| Setting | Meaning |
+|---|---|
+| `PORT` | Port, default `3000` |
+| `HOST` | Default `127.0.0.1` (this computer only). `0.0.0.0` accepts other devices |
+| `HTTPS=1` | Set when the site is served over HTTPS, so sign-in cookies are sent only over HTTPS |
+| `DB_FILE` | Database file, default `data/tlab.db` |
+
+For branches to connect over the internet, run it on one server behind an HTTPS web server. Do not expose the plain HTTP port to the internet.
+
+**Backups:** all data is in `data/`. Stop the app and copy the whole folder. It is never committed to git.
+
+## Who can do what
+
+| | Cashier | Branch manager | Owner |
+|---|---|---|---|
+| Sell, see orders | Own branch | Own branch | All |
+| Discounts, refunds, stock, purchases, expenses, reports | – | Own branch | All |
+| Transfer stock, menu, staff, branches, settings | – | – | Yes |
+
+## How the numbers work
+
+- Prices include tax. The tax rate starts at 0%; set yours under Settings.
+- A sale takes its recipe and toppings from stock. Stock may go below zero so a sale is never blocked; the item is then marked for counting.
+- Ingredient cost is a weighted average of purchases, per branch.
+- Net profit = sales after tax − ingredients used − waste and count differences − expenses. Buying stock is not itself an expense, so do not also enter it under Expenses.
+- A refund removes the sale from the day it was sold. If the drinks were already made, their ingredients stay as a cost.
+- The sugar and ice choices are saved with the order but do not change the recipe quantities.
+
+## Tests
+
+```bash
+npm test
+```
