@@ -43,6 +43,7 @@ For branches to connect over the internet, run it on one server behind an HTTPS 
 | | Cashier | Branch manager | Owner |
 |---|---|---|---|
 | Open and close the day, sell, record preparation, see orders | Own branch | Own branch | All |
+| Kitchen screen | Own branch | Own branch | All |
 | Add and find customers, use a coupon | Yes | Yes | Yes |
 | Customer list, statements and payments | – | All customers | All |
 | Discounts, refunds, returns to suppliers, stock, purchases, expenses, reports | – | Own branch | All |
@@ -63,6 +64,7 @@ For branches to connect over the internet, run it on one server behind an HTTPS 
 - Card, wallet and app sales wait under "Not in the bank yet" until the owner records that they arrived. The fee taken off is a cost for the whole shop, so it shows only when no branch is chosen.
 - Deposits, withdrawals, transfers and starting balances are not in profit. Differences in later counts are.
 - A kitchen batch can make an ingredient (Milk base): its ingredients leave the stock and what came out enters it at their cost, so it counts in profit when a drink that uses it is sold. Set what a batch makes in the item's sizes under Items and prices. The recipes sheet does not say how much a batch gives, so enter that yourself.
+- The kitchen screen shows paid orders until they are marked ready, and checks for new ones every 4 seconds. The time turns yellow after 5 minutes and red after 10. An order nobody marked leaves the screen after 12 hours. A refunded order stays, crossed out, until the kitchen confirms.
 - A warehouse is a branch that holds stock and does not sell. Mark it under Settings, Branches.
 - Branch requests: goods leave the sender when sent and enter the other branch when it counts them, at the sender's average cost. In between they still count in the shop's value. What did not arrive goes back to the sender or is recorded as the sender's waste.
 - Purchase orders: a manager asks, the owner chooses the supplier and approves, and each delivery is received as a purchase. What did not arrive stays on the order. Suggested quantities are 7 days of use plus the low-stock level, less stock on hand and on the way.

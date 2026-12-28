@@ -631,6 +631,33 @@ test('branch requests: ask, send what there is, count what arrived, and keep the
   assert.equal(await need(), 200);
 });
 
+test('kitchen: orders wait, start, finish and come back, without prices', async t => {
+  const s = await shop(); t.after(s.stop);
+  const ok = async p => { const r = await p; assert.equal(r.error, undefined, r.error); return r; };
+  const get = () => ok(s.cashier('kitchen')), to = (id, to, who = s.cashier) => who('kitchen', { id, to });
+  const a = await ok(s.cashier('orders', sale(s))), b = await ok(s.cashier('orders', sale(s, { items: [{ size_id: s.size.id, sugar: 0, ice: 'none', qty: 3, toppings: [] }] }))), far = await ok(s.owner('orders', sale(s, { branch_id: 2 })));
+  let k = await get();
+  assert.deepEqual([k.orders.map(o => [o.id, o.kitchen]), k.done.length, k.average], [[[a.id, 'new'], [b.id, 'new']], 0, null]);
+  assert.deepEqual([k.orders[0].items[0].toppings.length, k.orders[1].items[0].qty], [1, 3]);
+  assert.doesNotMatch(JSON.stringify(k), /price|total|cogs|payment/);
+  assert.equal((await s.cashier('kitchen?branch=2')).status, 403);
+  assert.equal((await to(far.id, 'done')).status, 403);
+  assert.equal((await to(a.id, 'new')).status, 400);
+  await ok(to(a.id, 'making')); assert.equal((await get()).orders[0].kitchen, 'making');
+  await ok(to(a.id, 'done')); k = await get();
+  assert.deepEqual([k.orders.map(o => o.id), k.done.map(o => o.id), typeof k.average], [[b.id], [a.id], 'number']);
+  const ready = k.done[0].ready_at; await ok(to(a.id, 'done')); assert.equal((await get()).done[0].ready_at, ready); // a second tap changes nothing
+  await ok(to(a.id, 'making')); assert.equal((await get()).orders.length, 2);
+  // A part refund leaves what is still to be made; a full one says stop.
+  await ok(s.manager('orders/refund', { id: b.id, note: 'x', items: [{ id: b.items[0].id, qty: 1 }] })); assert.equal((await get()).orders[1].items[0].qty, 2);
+  await ok(s.manager('orders/refund', { id: b.id, note: 'x' })); assert.equal((await get()).orders[1].status, 'refunded');
+  const sales = (await report(s)).sales, late = await ok(s.cashier('orders', sale(s)));
+  await ok(s.cashier('kitchen/clear', { branch_id: 1, up_to: b.id })); // an order that arrived meanwhile stays
+  k = await get(); assert.deepEqual([k.orders.map(o => o.id), k.done.length], [[late.id], 0]);
+  assert.equal((await s.owner('kitchen?branch=2')).orders.length, 1);
+  assert.equal((await report(s)).sales, sales + late.total);
+});
+
 test('no label is written twice', () => {
   const src = readFileSync(new URL('../public/i18n.js', import.meta.url), 'utf8'), at = src.indexOf('const E');
   for (const part of [src.slice(0, at), src.slice(at)]) {
@@ -661,6 +688,7 @@ test('a database from the first version is upgraded without losing orders', () =
       assert.deepEqual(back.map(r => ({ ...r })), [{ day: '2020-01-02', amount: 50, note: 'cold', total: 50 }]);
       db.prepare('SELECT * FROM ledger').all();
       for (const [table, column] of [['orders', 'shift_id'], ['orders', 'refund_shift_id'], ['expenses', 'shift_id']]) db.prepare(`SELECT ${column} FROM ${table}`).all();
+      assert.equal(db.prepare("SELECT COUNT(*) AS n FROM orders WHERE kitchen<>'done'").get().n, 0); // old sales are not waiting to be made
       assert.match(db.prepare("SELECT sql FROM sqlite_master WHERE name='order_items'").get().sql, /REFERENCES orders\(id\)/);
       assert.equal(db.prepare('PRAGMA foreign_keys').get().foreign_keys, 1);
       db.close();

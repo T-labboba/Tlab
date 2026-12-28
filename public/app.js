@@ -159,7 +159,7 @@ function importedDialog(r, more, failed) {
 }
 
 // ---- frame ----
-const VIEWS = { home: [homeView, 'manager'], shift: [shiftView, 'cashier'], pos: [posView, 'cashier'], prep: [prepView, 'cashier'], orders: [ordersView, 'cashier'], stock: [stockView, 'manager'], requests: [requestsView, 'manager'], purchases: [purchasesView, 'manager'], expenses: [expensesView, 'manager'], money: [moneyView, 'manager'], customers: [customersView, 'manager'], returns: [returnsView, 'manager'], reports: [reportsView, 'manager'], menu: [menuView, 'owner'], settings: [settingsView, 'owner'] };
+const VIEWS = { home: [homeView, 'manager'], shift: [shiftView, 'cashier'], pos: [posView, 'cashier'], kitchen: [kitchenView, 'cashier'], prep: [prepView, 'cashier'], orders: [ordersView, 'cashier'], stock: [stockView, 'manager'], requests: [requestsView, 'manager'], purchases: [purchasesView, 'manager'], expenses: [expensesView, 'manager'], money: [moneyView, 'manager'], customers: [customersView, 'manager'], returns: [returnsView, 'manager'], reports: [reportsView, 'manager'], menu: [menuView, 'owner'], settings: [settingsView, 'owner'] };
 const RANK = { cashier: 0, manager: 1, owner: 2 };
 const allowed = v => VIEWS[v] && RANK[S.user.role] >= RANK[VIEWS[v][1]] && (v !== 'requests' || S.places.length > 1);
 let view, renderId = 0;
@@ -383,6 +383,59 @@ async function prepView(tools) {
   return [...(b ? [h('p', { class: 'hint gap' }, t('prep_hint')), h('div', { class: 'grid gap' }, made.map(p => btn([h('b', null, nm(p)), p.sizes.length > 1 && h('small', null, p.sizes.map(x => nm(x)).join(lang === 'ar' ? '، ' : ', '))].filter(Boolean), () => open(p), 'drink')))] : [branchTiles(t('which_prep'))]),
     card(t(staff ? 'made_list' : 'prep_today'), null, staff && rows.length > 0 && totals([[t('batches_n'), n(live(rows).length)], [t('ingredients_cost'), money(cost)]]),
       table([t('time'), ...(staff ? branchHead() : []), t('items'), { end: t('made_qty') }, ...(staff ? [{ end: t('ingredients_cost') }, { end: t('unit_cost') }] : []), t('by'), { end: t('action') }], rows.map(x => ({ off: x.voided, cells: [h('bdi', null, `${staff ? dayName(x.day) + ' ' : ''}${clock(x.at)}`), ...(staff ? branchCell(x.branch_id) : []), h('bdi', null, x.note), x.made ? measure(x.made.qty, x.made.unit) : h('span', { class: 'hint' }, t('not_stocked')), ...(staff ? [money(x.cost), x.made ? h('bdi', { class: 'num' }, n(x.cost / x.made.qty / 100, 3)) : ''] : []), x.user, x.voided ? h('span', { class: 'tag off' }, t('cancelled')) : staff && btn(t('cancel'), () => confirmDialog(t('cancel_prep'), x.note, t('cancel_prep'), async () => { await api('prep/void', { ref: x.ref }); await saved(false); }), 'small danger')] })), t('no_prep_today')))];
+}
+
+// ---- kitchen screen ----
+let kitchenShow = 'all', kitchenBy = 'order', audio = null;
+const soundOn = () => localStorage.getItem('kitchen-sound') === '1';
+// Browsers allow sound only after a touch.
+addEventListener('pointerdown', () => { if (soundOn()) { audio ||= new AudioContext(); if (audio.state === 'suspended') audio.resume(); } });
+function beep() {
+  if (!soundOn() || !audio) return;
+  for (const [i, f] of [880, 1175].entries()) { const o = audio.createOscillator(), g = audio.createGain(), at = audio.currentTime + i * 0.18; o.frequency.value = f; g.gain.setValueAtTime(0.25, at); g.gain.exponentialRampToValueAtTime(0.001, at + 0.3); o.connect(g).connect(audio.destination); o.start(at); o.stop(at + 0.3); }
+}
+async function kitchenView(tools) {
+  const b = oneBranch(), mine = renderId;
+  if (S.branches.length === 1 && !sells(b)) return h('p', { class: 'empty' }, t('warehouse_note'));
+  if (!b || !sells(b)) return branchTiles(t('which_kitchen'), on(S.branches).filter(x => !x.warehouse));
+  let data = null, shot = '', known = null, ahead = 0, busy = false;
+  const bar = h('div', { class: 'cats' }), grid = h('div'), offline = h('p', { class: 'err gap', role: 'status', hidden: true }, t('kitchen_offline'));
+  const load = async () => {
+    try { data = await api('kitchen?branch=' + b); offline.hidden = true; } catch (e) { if (!S || !data) throw e; offline.hidden = false; return; }
+    ahead = Date.parse(data.now) - Date.now();
+    const fresh = data.orders.filter(o => known && !known.has(o.id)); known = new Set(data.orders.map(o => o.id));
+    if (fresh.length) beep();
+    const { now, ...rest } = data, next = JSON.stringify(rest);
+    if (next !== shot) { shot = next; draw(); }
+  };
+  const act = (path, body) => async () => { if (busy) return; busy = true; try { await api(path, body); await load(); } catch (e) { if (S) toast(errText(e.message)); } finally { busy = false; } };
+  const time = o => h('b', { class: 'clock num', 'data-at': o.at });
+  const extras = i => { const o = find(S.products, i.product_id)?.options || 'full'; return h('div', { class: 'row wrap' }, o !== 'none' && h('span', { class: 'tag ' + (i.sugar === 100 ? 'off' : 'warn') }, `${t('sugar')} ${i.sugar}%`), o === 'full' && h('span', { class: 'tag ' + (i.ice === 'normal' ? 'off' : 'warn') }, t('ice_' + i.ice)), i.toppings.map(x => h('span', { class: 'tag plus' }, '+ ', h('bdi', null, nm(x))))); };
+  const ticket = o => h('article', { class: `ticket ${o.status === 'refunded' ? 'gone' : o.kitchen}`, 'aria-label': `${t('order')} ${o.number}` }, h('header', null, h('span', { class: 'no' }, `#${o.number}`), h('span', { class: 'hint' }, typeOf(o), o.customer && [h('br'), h('bdi', null, o.customer)]), time(o)),
+    o.items.map(i => h('div', { class: 'cup' }, h('div', { class: 'row' }, h('b', { class: 'many' + (i.qty > 1 ? ' multi' : '') }, `${i.qty}×`), h('b', null, h('bdi', null, nm(i)), ' ', h('bdi', { class: 'hint' }, nm(i, 'size')))), h('small', { class: 'sub' }, catOf(i.product_id)), extras(i))),
+    o.status === 'refunded' ? h('footer', null, h('p', { class: 'err' }, t('kitchen_cancelled')), btn(t('kitchen_ok'), act('kitchen', { id: o.id, to: 'done' })))
+      : h('footer', null, o.kitchen === 'new' ? [btn(t('kitchen_start'), act('kitchen', { id: o.id, to: 'making' }), 'primary'), btn(t('kitchen_ready'), act('kitchen', { id: o.id, to: 'done' }))] : btn(t('kitchen_ready'), act('kitchen', { id: o.id, to: 'done' }), 'ready')));
+  const SHOWS = { all: () => true, new: o => o.kitchen === 'new', making: o => o.kitchen === 'making', dine_in: o => o.type === 'dine_in', takeaway: o => o.type === 'takeaway', delivery: o => o.type === 'delivery' };
+  const draw = () => {
+    const live = data.orders.filter(o => o.status === 'paid'), shown = data.orders.filter(SHOWS[kitchenShow]), pick = f => () => { f(); draw(); };
+    bar.replaceChildren(...Object.keys(SHOWS).filter(k => k === kitchenShow || ['all', 'new', 'making'].includes(k) || live.some(SHOWS[k])).map(k => btn(`${t({ all: 'all', new: 'r_new', making: 'kitchen_making' }[k] || k)} (${n(live.filter(SHOWS[k]).length)})`, pick(() => { kitchenShow = k; }), '', { 'aria-pressed': String(k === kitchenShow) })));
+    const kinds = new Map();
+    for (const o of shown.filter(x => x.status === 'paid')) for (const i of o.items) { const k = `${i.product_id}|${i.size_id}`, x = kinds.get(k) || { ...i, qty: 0, orders: new Set() }; x.qty += i.qty; x.orders.add(o.number); kinds.set(k, x); }
+    grid.replaceChildren(!shown.length ? h('p', { class: 'empty big' }, t(data.orders.length ? 'no_match' : 'kitchen_empty')) : kitchenBy === 'order' ? h('div', { class: 'tickets' }, shown.map(ticket))
+      : card(t('kitchen_items'), null, table([t('drinks'), t('size'), { end: t('qty') }, t('orders_list')], [...kinds.values()].sort((x, y) => y.qty - x.qty).map(i => [[h('b', null, nm(i)), h('small', { class: 'sub' }, catOf(i.product_id))], nm(i, 'size'), h('b', { class: 'many' }, n(i.qty)), h('bdi', null, [...i.orders].map(x => '#' + x).join('  '))]), '')),
+      data.done.length > 0 && card(t('kitchen_last'), data.average != null && h('span', { class: 'hint' }, `${t('kitchen_average')}: `, h('bdi', null, `${n(data.average / 60, 1)} ${t('minutes')}`)), h('div', { class: 'cats' }, data.done.map(o => btn([`#${o.number} · `, h('bdi', null, clock(o.ready_at)), ' ↺'], act('kitchen', { id: o.id, to: 'making' }), '', { 'aria-label': `${t('kitchen_back')} #${o.number}`, title: t('kitchen_back') })))) || '');
+    for (const x of mode.children) x.setAttribute('aria-pressed', String(x.value === kitchenBy));
+    clear.hidden = !data.orders.length; tick();
+  };
+  const tick = () => { for (const e of grid.querySelectorAll('[data-at]')) { const s = Math.max(0, Math.floor((Date.now() + ahead - Date.parse(e.dataset.at)) / 1000)); e.textContent = s < 3600 ? `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}` : `${Math.floor(s / 3600)}:${String(Math.floor(s / 60) % 60).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}`; e.className = 'clock num ' + (s >= 600 ? 'late' : s >= 300 ? 'slow' : ''); } };
+  const mode = h('div', { class: 'cats row' }, ['order', 'item'].map(x => btn(t('kitchen_by_' + x), () => { kitchenBy = x; draw(); }, '', { value: x }))); mode.style.marginBottom = 0;
+  const sound = btn(t('kitchen_sound'), () => { localStorage.setItem('kitchen-sound', soundOn() ? '0' : '1'); sound.setAttribute('aria-pressed', String(soundOn())); if (soundOn()) { audio ||= new AudioContext(); audio.resume().then(beep); } }, '', { 'aria-pressed': String(soundOn()) });
+  const clear = btn(t('kitchen_clear'), () => { const up_to = Math.max(...data.orders.map(o => o.id)); confirmDialog(t('kitchen_clear'), t('kitchen_clear_q'), t('kitchen_clear'), async () => { await api('kitchen/clear', { branch_id: b, up_to }); await load(); }); }, 'danger', { hidden: true });
+  tools.append(mode, sound, btn(t('full_screen'), () => (document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen()).catch(() => { })), clear);
+  await load();
+  const every = (ms, f) => { const id = setInterval(() => { if (mine !== renderId || !S) return clearInterval(id); f(); }, ms); };
+  every(1000, tick); every(4000, () => { if (!busy) load().catch(() => { }); });
+  return [offline, bar, grid];
 }
 
 // ---- customers ----

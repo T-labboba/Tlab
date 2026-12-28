@@ -9,6 +9,7 @@ import { parseCopy, loadCopy, parseSheet, loadSheet } from './import.js';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const SESSION_MS = 12 * 3600e3;
+const KITCHEN_MS = 12 * 3600e3; // an order nobody marked as ready leaves the kitchen screen after this
 const ALL = ['owner', 'manager', 'cashier'], MANAGE = ['owner', 'manager'], OWNER = ['owner'];
 
 class ApiError extends Error { constructor(status, code) { super(code); this.status = status; } }
@@ -302,7 +303,7 @@ export function createApp({ file = ':memory:', secure = false, setupCode = rando
       if (b.expected_total !== undefined && b.expected_total !== total) fail('price_changed', 409);
       if (payment === 'credit' && total > forTill(customer).credit_left) fail('credit_limit');
       const day = today(), number = get('SELECT COALESCE(MAX(number),0)+1 AS n FROM orders WHERE branch_id=? AND day=?', branch, day).n;
-      const id = insert('INSERT INTO orders(client_id,branch_id,number,user_id,day,at,subtotal,discount,tax,total,cogs,payment,type,app_id,app_fee,delivery_fee,uncosted,shift_id,customer_id,coupon_id) VALUES(?,?,?,?,?,?,?,?,?,?,0,?,?,?,?,?,?,?,?,?)',
+      const id = insert('INSERT INTO orders(client_id,branch_id,number,user_id,day,at,subtotal,discount,tax,total,cogs,payment,type,app_id,app_fee,delivery_fee,uncosted,shift_id,customer_id,coupon_id,kitchen) VALUES(?,?,?,?,?,?,?,?,?,?,0,?,?,?,?,?,?,?,?,?,\'new\')',
         key, branch, number, c.user.id, day, new Date().toISOString(), subtotal, discount, Math.round(total * rate / (100 + rate)), total, payment,
         type, app?.id ?? null, app ? Math.min(total, Math.round((total - fee) * app.percent / 100) + app.fixed) : 0, fee, uncosted, shift.id, customer?.id ?? null, coupon?.id ?? null);
       for (const l of lines) run('INSERT INTO order_items(order_id,product_id,size_id,name_en,name_ar,size_en,size_ar,sugar,ice,toppings,qty,unit_price,total) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)', id, ...l);
@@ -400,6 +401,32 @@ export function createApp({ file = ':memory:', secure = false, setupCode = rando
       if (same && same.id !== b.id) fail('code_taken');
       if (from_day && to_day && from_day > to_day) fail('invalid_date');
       return save('coupons', b.id, { code, kind, value: kind === 'bogo' ? 0 : int(b.value, 1, kind === 'percent' ? 100 : undefined), category_id: b.category_id ? exists('categories', b.category_id).id : null, min_total: int(b.min_total ?? 0), from_day, to_day, max_uses: b.max_uses == null ? null : int(b.max_uses, 1), active: flag(b.active) });
+    }],
+
+    // ---- kitchen screen: what is still to be made in a branch, without prices ----
+    'GET /api/kitchen': [ALL, c => {
+      const branch = branchFor(c, c.query.get('branch') ? Number(c.query.get('branch')) : null), now = new Date();
+      const card = o => ({
+        id: o.id, number: o.number, at: o.at, type: o.type, status: o.status, kitchen: o.kitchen, started_at: o.started_at, ready_at: o.ready_at,
+        app: o.app_id && get('SELECT name FROM apps WHERE id=?', o.app_id).name, customer: o.customer_id && get('SELECT name FROM customers WHERE id=?', o.customer_id).name,
+        items: all('SELECT id,product_id,size_id,name_en,name_ar,size_en,size_ar,sugar,ice,toppings,qty FROM order_items WHERE order_id=?', o.id).map(i => ({ ...i, toppings: JSON.parse(i.toppings).map(x => ({ name_en: x.name_en, name_ar: x.name_ar })) }))
+      });
+      return {
+        now: now.toISOString(), orders: all("SELECT * FROM orders WHERE branch_id=? AND kitchen<>'done' AND at>? ORDER BY id", branch, new Date(now - KITCHEN_MS).toISOString()).map(card),
+        done: all("SELECT * FROM orders WHERE branch_id=? AND day=? AND kitchen='done' AND ready_at IS NOT NULL AND status='paid' ORDER BY ready_at DESC LIMIT 6", branch, today()).map(card),
+        average: get("SELECT AVG(unixepoch(ready_at)-unixepoch(at)) AS v FROM orders WHERE branch_id=? AND day=? AND kitchen='done' AND ready_at IS NOT NULL", branch, today()).v
+      };
+    }],
+    'POST /api/kitchen': [ALL, (c, b) => {
+      const o = owned(c, 'orders', b.id), to = oneOf(b.to, ['making', 'done']), now = new Date().toISOString();
+      if (to === 'making') run("UPDATE orders SET kitchen='making', started_at=COALESCE(started_at,?), ready_at=NULL WHERE id=?", now, o.id);
+      else if (o.kitchen !== 'done') run("UPDATE orders SET kitchen='done', ready_at=? WHERE id=?", now, o.id);
+      return { ok: true };
+    }],
+    // Takes everything off the screen without counting it in the average time.
+    'POST /api/kitchen/clear': [ALL, (c, b) => {
+      run("UPDATE orders SET kitchen='done' WHERE branch_id=? AND kitchen<>'done' AND id<=?", branchFor(c, b.branch_id), int(b.up_to, 1));
+      return { ok: true };
     }],
 
     // ---- day open and close ----

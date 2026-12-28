@@ -12,6 +12,7 @@ const ORDERS = `id INTEGER PRIMARY KEY, client_id TEXT NOT NULL UNIQUE, branch_i
   app_fee INTEGER NOT NULL DEFAULT 0, delivery_fee INTEGER NOT NULL DEFAULT 0, uncosted INTEGER NOT NULL DEFAULT 0,
   shift_id INTEGER REFERENCES shifts(id), refund_shift_id INTEGER REFERENCES shifts(id),
   customer_id INTEGER REFERENCES customers(id), coupon_id INTEGER REFERENCES coupons(id),
+  kitchen TEXT NOT NULL DEFAULT 'done', started_at TEXT, ready_at TEXT,
   UNIQUE(branch_id, day, number)`;
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS apps(id INTEGER PRIMARY KEY, name TEXT NOT NULL, percent REAL NOT NULL DEFAULT 0, fixed INTEGER NOT NULL DEFAULT 0, active INTEGER NOT NULL DEFAULT 1);
@@ -125,6 +126,8 @@ export function openDb(file) {
     if (!db.prepare(`PRAGMA table_info(${table})`).all().some(c => c.name === 'at')) db.exec(`ALTER TABLE ${table} ADD COLUMN at TEXT NOT NULL DEFAULT ''`);
   if (!db.prepare('PRAGMA table_info(purchases)').all().some(c => c.name === 'order_id')) db.exec('ALTER TABLE purchases ADD COLUMN order_id INTEGER REFERENCES purchase_orders(id)');
   if (!db.prepare('PRAGMA table_info(branches)').all().some(c => c.name === 'warehouse')) db.exec('ALTER TABLE branches ADD COLUMN warehouse INTEGER NOT NULL DEFAULT 0');
+  // Sales from before the kitchen screen count as already made.
+  if (!db.prepare('PRAGMA table_info(orders)').all().some(c => c.name === 'kitchen')) db.exec("ALTER TABLE orders ADD COLUMN kitchen TEXT NOT NULL DEFAULT 'done'; ALTER TABLE orders ADD COLUMN started_at TEXT; ALTER TABLE orders ADD COLUMN ready_at TEXT");
   // What a kitchen batch adds to the stock. A batch named like an ingredient it does not use (Milk base) makes that ingredient.
   if (!db.prepare('PRAGMA table_info(sizes)').all().some(c => c.name === 'makes_id')) db.exec(`ALTER TABLE sizes ADD COLUMN makes_id INTEGER REFERENCES ingredients(id); ALTER TABLE sizes ADD COLUMN makes_qty REAL;
     UPDATE sizes SET makes_id=(SELECT i.id FROM ingredients i JOIN products p ON p.id=sizes.product_id WHERE p.options='prep' AND lower(i.name_en)=lower(p.name_en) AND i.id NOT IN (SELECT ingredient_id FROM recipes WHERE size_id=sizes.id) LIMIT 1)`);
@@ -133,7 +136,7 @@ export function openDb(file) {
       SELECT id,refund_shift_id,COALESCE(date(refunded_at),day),COALESCE(refunded_at,at),total,1,0,COALESCE(refund_note,''),COALESCE(refunded_by,user_id) FROM orders WHERE status='refunded';
     INSERT INTO return_items SELECT r.id,i.product_id,i.name_en,i.name_ar,i.size_en,i.size_ar,i.qty,i.total FROM returns r JOIN order_items i ON i.order_id=r.order_id`);
   db.exec(LEDGER);
-  db.exec(`CREATE INDEX IF NOT EXISTS orders_shift ON orders(shift_id); CREATE INDEX IF NOT EXISTS orders_customer ON orders(customer_id); CREATE INDEX IF NOT EXISTS orders_coupon ON orders(coupon_id);
+  db.exec(`CREATE INDEX IF NOT EXISTS orders_shift ON orders(shift_id); CREATE INDEX IF NOT EXISTS orders_customer ON orders(customer_id); CREATE INDEX IF NOT EXISTS orders_coupon ON orders(coupon_id); CREATE INDEX IF NOT EXISTS orders_kitchen ON orders(branch_id) WHERE kitchen<>'done';
     CREATE INDEX IF NOT EXISTS customer_paid ON customer_payments(customer_id); CREATE INDEX IF NOT EXISTS return_lines ON return_items(return_id);`);
   db.exec('PRAGMA foreign_keys=ON');
   const put = db.prepare('INSERT OR IGNORE INTO settings VALUES(?,?)');
