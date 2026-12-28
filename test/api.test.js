@@ -53,6 +53,7 @@ async function shop() {
   for (const role of ['manager', 'cashier']) assert.equal((await owner('users', { name: role, username: role, password: 'password1', role, branch_id: 1 })).status, 200);
   assert.equal((await manager('login', { username: 'manager', password: 'password1' })).status, 200);
   assert.equal((await cashier('login', { username: 'cashier', password: 'password1' })).status, 200);
+  for (const branch_id of [1, 2]) assert.equal((await owner('shift/open', { branch_id, opening: 0 })).status, 200);
   const boot = await owner('bootstrap');
   const supplier_id = (await owner('suppliers', { name: 'S' })).id;
   return { app, base, client, owner, manager, cashier, boot, supplier_id, size: boot.products[0].sizes[0], day: boot.today, stop: () => { app.server.closeAllConnections(); app.server.close(); } };
@@ -173,6 +174,7 @@ test('Easacc copy: numbers arrive whole, and sales use order type, app fee and f
   assert.deepEqual([b.settings.delivery_fees, b.apps[0].percent, b.apps[1].fixed], ['40,50', 20, 100]);
   const stock = (await call('stock?branch=1')).items;
   assert.deepEqual(stock.map(i => [i.qty, i.avg_cost]), [[1000, 5], [-20, 0]]);
+  await call('shift/open', { branch_id: 1, opening: 0 });
   const sell = (n, over) => call('orders', { client_id: 'k' + Math.random(), branch_id: 1, payment: 'cash', items: [{ size_id: size(n).id, sugar: 100, ice: 'normal', qty: 1, toppings: [] }], ...over });
   const o = await sell('Mango', { type: 'delivery', app_id: fast, payment: 'app' });
   assert.deepEqual([o.total, o.cogs, o.app_fee, o.app], [6000, 1000, 1200, 'Fast']);
@@ -250,6 +252,56 @@ test('recipes sheet: recipes, preparation, branch stock and price correction', a
   assert.deepEqual((await s.owner('import-sheet', { sheet })).kept, ['A', 'B']); // real work is never overwritten
 });
 
+test('day close: cash count, refunds, expenses, blind count and corrections', async t => {
+  const s = await shop(); t.after(s.stop);
+  const shift = async (who = s.owner, b = 1) => who('shift?branch=' + b), first = (await shift()).open;
+  assert.equal((await s.cashier('shift/open', { branch_id: 1, opening: 5 })).error, 'shift_open');
+  assert.equal((await s.cashier('shift/open', { branch_id: 2, opening: 5 })).status, 403);
+  const one = { items: [{ size_id: s.size.id, sugar: 50, ice: 'less', qty: 1, toppings: [] }] }, price = s.size.price;
+  const cash = await s.cashier('orders', sale(s, one));
+  await s.cashier('orders', sale(s, { ...one, payment: 'card' }));
+  assert.equal((await s.cashier('shift/cash', { branch_id: 1, kind: 'in', amount: 5000, note: 'change' })).status, 200);
+  assert.equal((await s.cashier('shift/cash', { branch_id: 1, kind: 'out', amount: 1500, note: 'ice' })).status, 200);
+  for (const amount of [0, -5, 1.5]) assert.equal((await s.cashier('shift/cash', { branch_id: 1, kind: 'out', amount, note: 'x' })).error, 'invalid_number');
+  const spent = { branch_id: 1, category: 'other', day: s.day, note: '' };
+  await s.manager('expenses', { ...spent, amount: 700, from_drawer: true });
+  await s.manager('expenses/void', { id: (await s.manager('expenses', { ...spent, amount: 900, from_drawer: true })).id });
+  await s.manager('expenses', { ...spent, amount: 100 });
+  let open = (await shift()).open;
+  assert.deepEqual([open.orders, open.sales, open.expenses, open.expected], [2, price * 2, 700, price + 5000 - 1500 - 700]);
+  const blind = (await shift(s.cashier)).open;
+  for (const k of ['expected', 'sales', 'paid', 'expenses']) assert.equal(k in blind, false);
+  assert.equal(blind.moves.length, 2);
+  assert.equal((await s.cashier('shifts')).status, 403);
+
+  const profit = (await report(s)).profit, counted = open.expected - 250;
+  assert.equal((await s.cashier('shift/close', { id: first.id, counted, left: counted + 1 })).error, 'left_too_much');
+  const closed = await s.cashier('shift/close', { id: first.id, counted, left: 1000 });
+  assert.deepEqual([closed.status, closed.expected, closed.counted, closed.left_in], [200, open.expected, counted, 1000]);
+  assert.equal((await s.cashier('shift/close', { id: first.id, counted, left: 0 })).error, 'shift_closed');
+  assert.deepEqual([(await report(s)).cash_diff, (await report(s)).profit], [-250, profit - 250]);
+
+  // Closed: no sales, cash refunds or drawer expenses until it opens again.
+  assert.equal((await s.cashier('orders', sale(s, one))).error, 'shift_closed');
+  assert.equal((await s.manager('orders/refund', { id: cash.id, note: 'x', restock: false })).error, 'shift_closed');
+  assert.equal((await s.manager('expenses', { ...spent, amount: 1, from_drawer: true })).error, 'shift_closed');
+  assert.deepEqual([(await shift()).open, (await shift()).last_left], [null, 1000]);
+  assert.equal((await s.cashier('shift/open', { branch_id: 1, opening: 900 })).status, 200);
+  assert.equal((await s.manager('orders/refund', { id: cash.id, note: 'x', restock: false })).status, 200);
+  open = (await shift()).open;
+  assert.deepEqual([open.carried, open.refunds, open.expected], [1000, price, 900 - price]);
+
+  // The closed shift keeps its figures; only its count can be corrected, with a reason.
+  assert.equal((await s.cashier('shift/recount', { id: first.id, counted: 5000, note: 'x' })).status, 403);
+  assert.equal((await s.manager('shift/recount', { id: first.id, counted: 5000, note: '' })).error, 'invalid_text');
+  assert.equal((await s.manager('shift/recount', { id: first.id, counted: closed.expected, note: 'typo' })).status, 200);
+  const row = (await s.manager(`shifts?from=${s.day}&to=${s.day}`)).rows.find(x => x.id === first.id);
+  assert.deepEqual([row.expected, row.counted, row.sales, row.refunds], [closed.expected, closed.expected, price * 2, 0]);
+  assert.match(row.note, /typo/);
+  assert.equal((await report(s)).cash_diff, 0);
+  assert.equal((await s.manager('shift/recount', { id: 2, counted: 1, note: 'x' })).status, 403); // another branch
+});
+
 test('a database from the first version is upgraded without losing orders', () => {
   const dir = mkdtempSync(join(tmpdir(), 'tlab-')), file = join(dir, 'x.db');
   try {
@@ -265,6 +317,7 @@ test('a database from the first version is upgraded without losing orders', () =
       const db = openDb(file);
       const { type, total } = db.prepare('SELECT * FROM orders WHERE id=7').get();
       assert.deepEqual([type, total], ['dine_in', 100]);
+      for (const [table, column] of [['orders', 'shift_id'], ['orders', 'refund_shift_id'], ['expenses', 'shift_id']]) db.prepare(`SELECT ${column} FROM ${table}`).all();
       assert.match(db.prepare("SELECT sql FROM sqlite_master WHERE name='order_items'").get().sql, /REFERENCES orders\(id\)/);
       assert.equal(db.prepare('PRAGMA foreign_keys').get().foreign_keys, 1);
       db.close();

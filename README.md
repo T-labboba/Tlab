@@ -42,7 +42,7 @@ For branches to connect over the internet, run it on one server behind an HTTPS 
 
 | | Cashier | Branch manager | Owner |
 |---|---|---|---|
-| Sell, record preparation, see orders | Own branch | Own branch | All |
+| Open and close the day, sell, record preparation, see orders | Own branch | Own branch | All |
 | Discounts, refunds, stock, purchases, expenses, reports | – | Own branch | All |
 | Transfer stock, menu, staff, branches, settings | – | – | Yes |
 
@@ -51,6 +51,8 @@ For branches to connect over the internet, run it on one server behind an HTTPS 
 - Prices include tax. The tax rate starts at 0%; set yours under Settings.
 - A sale takes its recipe and toppings from stock. Stock may go below zero so a sale is never blocked; the item is then marked for counting.
 - Ingredient cost is a weighted average of purchases, per branch.
+- A branch sells only while its day is open. Cash expected = opening cash + cash sales − cash refunds + cash in − cash out − expenses paid from the drawer. The cashier is asked to count before seeing that figure. More than one shift a day is fine.
+- A refund takes cash from the shift that pays it back, not the one that sold it. Cash over or short counts in profit on the day of the shift.
 - Kitchen batches (a boba pot, brewed tea, syrups) take their ingredients when they are recorded under Preparation, not when drinks are sold. Their cost counts on that day. What they make is not added to stock, so record a count for items such as syrup.
 - Loading the recipes sheet again replaces recipes, but loads stock only for branches with no stock changes yet.
 - The owner can correct a wrong average price under Stock. That changes what the stock is worth, not the profit.

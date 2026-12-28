@@ -10,6 +10,7 @@ const ORDERS = `id INTEGER PRIMARY KEY, client_id TEXT NOT NULL UNIQUE, branch_i
   status TEXT NOT NULL DEFAULT 'paid' CHECK(status IN ('paid','refunded')), refund_note TEXT, refunded_by INTEGER REFERENCES users(id), refunded_at TEXT,
   type TEXT NOT NULL DEFAULT 'dine_in' CHECK(type IN ('dine_in','takeaway','delivery')), app_id INTEGER REFERENCES apps(id),
   app_fee INTEGER NOT NULL DEFAULT 0, delivery_fee INTEGER NOT NULL DEFAULT 0, uncosted INTEGER NOT NULL DEFAULT 0,
+  shift_id INTEGER REFERENCES shifts(id), refund_shift_id INTEGER REFERENCES shifts(id),
   UNIQUE(branch_id, day, number)`;
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS apps(id INTEGER PRIMARY KEY, name TEXT NOT NULL, percent REAL NOT NULL DEFAULT 0, fixed INTEGER NOT NULL DEFAULT 0, active INTEGER NOT NULL DEFAULT 1);
@@ -37,6 +38,11 @@ CREATE TABLE IF NOT EXISTS toppings(id INTEGER PRIMARY KEY, name_en TEXT NOT NUL
   ingredient_id INTEGER REFERENCES ingredients(id), qty REAL NOT NULL DEFAULT 0, active INTEGER NOT NULL DEFAULT 1, std_cost INTEGER);
 CREATE TABLE IF NOT EXISTS stock(branch_id INTEGER NOT NULL REFERENCES branches(id), ingredient_id INTEGER NOT NULL REFERENCES ingredients(id),
   qty REAL NOT NULL DEFAULT 0, avg_cost REAL NOT NULL DEFAULT 0, PRIMARY KEY(branch_id, ingredient_id));
+CREATE TABLE IF NOT EXISTS shifts(id INTEGER PRIMARY KEY, branch_id INTEGER NOT NULL REFERENCES branches(id), day TEXT NOT NULL,
+  opened_at TEXT NOT NULL, opened_by INTEGER NOT NULL REFERENCES users(id), carried INTEGER, opening INTEGER NOT NULL,
+  closed_at TEXT, closed_by INTEGER REFERENCES users(id), expected INTEGER, counted INTEGER, left_in INTEGER, note TEXT NOT NULL DEFAULT '', totals TEXT);
+CREATE UNIQUE INDEX IF NOT EXISTS one_open_shift ON shifts(branch_id) WHERE closed_at IS NULL;
+CREATE TABLE IF NOT EXISTS drawer_moves(id INTEGER PRIMARY KEY, shift_id INTEGER NOT NULL REFERENCES shifts(id), amount INTEGER NOT NULL, note TEXT NOT NULL, user_id INTEGER NOT NULL REFERENCES users(id), at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS stock_moves(id INTEGER PRIMARY KEY, branch_id INTEGER NOT NULL REFERENCES branches(id), ingredient_id INTEGER NOT NULL REFERENCES ingredients(id),
   kind TEXT NOT NULL, qty REAL NOT NULL, value REAL NOT NULL, ref INTEGER, note TEXT, user_id INTEGER NOT NULL REFERENCES users(id), day TEXT NOT NULL, at TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS moves_day ON stock_moves(branch_id, day);
@@ -52,7 +58,7 @@ CREATE TABLE IF NOT EXISTS purchases(id INTEGER PRIMARY KEY, branch_id INTEGER N
 CREATE TABLE IF NOT EXISTS purchase_items(purchase_id INTEGER NOT NULL REFERENCES purchases(id), ingredient_id INTEGER NOT NULL REFERENCES ingredients(id), qty REAL NOT NULL, cost INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS payments(id INTEGER PRIMARY KEY, purchase_id INTEGER NOT NULL REFERENCES purchases(id), amount INTEGER NOT NULL, day TEXT NOT NULL, user_id INTEGER NOT NULL REFERENCES users(id));
 CREATE TABLE IF NOT EXISTS expenses(id INTEGER PRIMARY KEY, branch_id INTEGER NOT NULL REFERENCES branches(id), category TEXT NOT NULL, amount INTEGER NOT NULL,
-  day TEXT NOT NULL, note TEXT NOT NULL DEFAULT '', voided INTEGER NOT NULL DEFAULT 0, user_id INTEGER NOT NULL REFERENCES users(id));
+  day TEXT NOT NULL, note TEXT NOT NULL DEFAULT '', voided INTEGER NOT NULL DEFAULT 0, user_id INTEGER NOT NULL REFERENCES users(id), shift_id INTEGER REFERENCES shifts(id));
 `;
 
 export const DEFAULTS = { shop_name: 'T-Lab Boba', currency: 'EGP', timezone: 'Africa/Cairo', tax_rate: '0', day_start_hour: '0', receipt_note: '', delivery_fees: '' };
@@ -77,6 +83,10 @@ export function openDb(file) {
   db.exec('PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;');
   upgrade(db);
   db.exec(SCHEMA);
+  // Columns added after a shop was already set up.
+  for (const [table, column] of [['orders', 'shift_id'], ['orders', 'refund_shift_id'], ['expenses', 'shift_id']])
+    if (!db.prepare(`PRAGMA table_info(${table})`).all().some(c => c.name === column)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} INTEGER REFERENCES shifts(id)`);
+  db.exec('CREATE INDEX IF NOT EXISTS orders_shift ON orders(shift_id)');
   db.exec('PRAGMA foreign_keys=ON');
   const put = db.prepare('INSERT OR IGNORE INTO settings VALUES(?,?)');
   for (const [k, v] of Object.entries(DEFAULTS)) put.run(k, v);

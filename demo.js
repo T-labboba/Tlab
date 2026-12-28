@@ -30,6 +30,7 @@ for (const branch_id of [1, 2]) {
 let seed = 7; const rnd = k => (seed = (seed * 48271) % 2147483647) % k;
 let id = 0;
 for (let d = 29; d >= 0; d--) for (const branch_id of [1, 2]) {
+  const { id: shift } = await call('shift/open', { branch_id, opening: 50000 });
   const count = 9 + rnd(6) + (new Date(ago(d)).getUTCDay() >= 4 ? 7 : 0) - (branch_id === 2 ? 4 : 0);
   for (let k = 1; k <= count; k++) {
     const o = await call('orders', { client_id: 'demo' + ++id, branch_id, payment: ['cash', 'cash', 'card', 'wallet'][rnd(4)], items: Array.from({ length: 1 + rnd(3) }, () => ({ size_id: products[Math.min(rnd(7), rnd(7))].sizes[rnd(2)].id, sugar: 50, ice: 'normal', qty: 1, toppings: rnd(3) ? [] : [1 + rnd(3)] })) });
@@ -37,6 +38,11 @@ for (let d = 29; d >= 0; d--) for (const branch_id of [1, 2]) {
       app.db.prepare('UPDATE orders SET day=?, number=?, at=? WHERE id=?').run(ago(d), k, `${ago(d)}T${String(10 + rnd(10)).padStart(2, '0')}:${String(rnd(60)).padStart(2, '0')}:00.000Z`, o.id);
       app.db.prepare("UPDATE stock_moves SET day=? WHERE kind='sale' AND ref=?").run(ago(d), o.id);
     }
+  }
+  if (d) {
+    const cash = app.db.prepare("SELECT COALESCE(SUM(total),0) AS v FROM orders WHERE shift_id=? AND payment='cash'").get(shift).v;
+    await call('shift/close', { id: shift, counted: 50000 + cash - (rnd(4) ? 0 : 500), left: 50000 });
+    app.db.prepare('UPDATE shifts SET day=?, opened_at=?, closed_at=? WHERE id=?').run(ago(d), `${ago(d)}T08:00:00.000Z`, `${ago(d)}T21:30:00.000Z`, shift);
   }
 }
 await call('stock/adjust', { branch_id: 1, ingredient_id: 9, kind: 'waste', qty: 800, note: 'Demo' });

@@ -93,6 +93,24 @@ export function createApp({ file = ':memory:', secure = false, setupCode = rando
     app: o.app_id ? get('SELECT name FROM apps WHERE id=?', o.app_id).name : null
   });
 
+  // ---- the open day (shift) of a branch and its cash drawer ----
+  const openShift = branch => get('SELECT * FROM shifts WHERE branch_id=? AND closed_at IS NULL', branch);
+  const needShift = branch => openShift(branch) || fail('shift_closed', 409);
+  // Everything that passed through the shift. A refund leaves the drawer of the shift that paid it back.
+  function shiftTotals(s) {
+    const by = (sql, ...a) => Object.fromEntries(all(sql, ...a).map(r => [r.k, r.v]));
+    const paid = by('SELECT payment AS k, SUM(total) AS v FROM orders WHERE shift_id=? GROUP BY payment', s.id), back = by('SELECT payment AS k, SUM(total) AS v FROM orders WHERE refund_shift_id=? GROUP BY payment', s.id);
+    const { orders, discounts } = get('SELECT COUNT(*) AS orders, COALESCE(SUM(discount),0) AS discounts FROM orders WHERE shift_id=?', s.id);
+    const { cash_in, cash_out } = get('SELECT COALESCE(SUM(amount) FILTER(WHERE amount>0),0) AS cash_in, COALESCE(-SUM(amount) FILTER(WHERE amount<0),0) AS cash_out FROM drawer_moves WHERE shift_id=?', s.id);
+    const expenses = get('SELECT COALESCE(SUM(amount),0) AS v FROM expenses WHERE shift_id=? AND voided=0', s.id).v, sum = o => Object.values(o).reduce((a, v) => a + v, 0);
+    return { orders, discounts, paid, sales: sum(paid), refunds: sum(back), cash_refunds: back.cash || 0, cash_in, cash_out, expenses, expected: s.opening + (paid.cash || 0) - (back.cash || 0) + cash_in - cash_out - expenses };
+  }
+  const shiftDetail = ({ totals, ...s }) => ({
+    ...s, ...(s.closed_at ? JSON.parse(totals) : shiftTotals(s)),
+    ...get('SELECT o.name AS opened_name, (SELECT name FROM users WHERE id=?) AS closed_name, b.name_en AS branch_en, b.name_ar AS branch_ar FROM users o, branches b WHERE o.id=? AND b.id=?', s.closed_by, s.opened_by, s.branch_id)
+  });
+  const lastLeft = branch => get('SELECT left_in FROM shifts WHERE branch_id=? AND closed_at IS NOT NULL ORDER BY id DESC LIMIT 1', branch)?.left_in ?? null;
+
   const hideCosts = o => { delete o.cogs; delete o.app_fee; delete o.uncosted; return o; };
 
   // Save a simple row: updates when an id is given, otherwise inserts.
@@ -167,6 +185,7 @@ export function createApp({ file = ':memory:', secure = false, setupCode = rando
       const branch = activeBranch(c, b.branch_id), key = text(b.client_id, 60);
       const dup = get('SELECT * FROM orders WHERE client_id=?', key);
       if (dup) { branchFor(c, dup.branch_id); return c.user.role === 'cashier' ? hideCosts(orderDetail(dup)) : orderDetail(dup); } // a retry must never charge twice
+      const shift = needShift(branch);
       const type = oneOf(b.type ?? 'dine_in', ['dine_in', 'takeaway', 'delivery']), app = b.app_id ? exists('apps', b.app_id) : null;
       if (app && (type !== 'delivery' || !app.active)) fail('invalid_choice');
       const payment = oneOf(b.payment, app ? ['app', 'cash', 'card', 'wallet'] : ['cash', 'card', 'wallet']);
@@ -197,9 +216,9 @@ export function createApp({ file = ':memory:', secure = false, setupCode = rando
       const total = subtotal - discount + fee, rate = Number(settings().tax_rate);
       if (b.expected_total !== undefined && b.expected_total !== total) fail('price_changed', 409);
       const day = today(), number = get('SELECT COALESCE(MAX(number),0)+1 AS n FROM orders WHERE branch_id=? AND day=?', branch, day).n;
-      const id = insert('INSERT INTO orders(client_id,branch_id,number,user_id,day,at,subtotal,discount,tax,total,cogs,payment,type,app_id,app_fee,delivery_fee,uncosted) VALUES(?,?,?,?,?,?,?,?,?,?,0,?,?,?,?,?,?)',
+      const id = insert('INSERT INTO orders(client_id,branch_id,number,user_id,day,at,subtotal,discount,tax,total,cogs,payment,type,app_id,app_fee,delivery_fee,uncosted,shift_id) VALUES(?,?,?,?,?,?,?,?,?,?,0,?,?,?,?,?,?,?)',
         key, branch, number, c.user.id, day, new Date().toISOString(), subtotal, discount, Math.round(total * rate / (100 + rate)), total, payment,
-        type, app?.id ?? null, app ? Math.min(total, Math.round((total - fee) * app.percent / 100) + app.fixed) : 0, fee, uncosted);
+        type, app?.id ?? null, app ? Math.min(total, Math.round((total - fee) * app.percent / 100) + app.fixed) : 0, fee, uncosted, shift.id);
       for (const l of lines) run('INSERT INTO order_items(order_id,product_id,size_id,name_en,name_ar,size_en,size_ar,sugar,ice,toppings,qty,unit_price,total) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)', id, ...l);
       let cost = standard;
       for (const [i, q] of used) cost -= move(c, branch, i, 'sale', -q, { ref: id, day });
@@ -217,9 +236,49 @@ export function createApp({ file = ':memory:', secure = false, setupCode = rando
     'POST /api/orders/refund': [MANAGE, (c, b) => {
       const o = owned(c, 'orders', b.id);
       if (o.status !== 'paid') fail('already_refunded');
+      const shift = o.payment === 'cash' ? needShift(o.branch_id) : openShift(o.branch_id);
       // Unmade drinks return their ingredients; made drinks stay as a cost.
       if (b.restock) for (const m of all("SELECT * FROM stock_moves WHERE kind='sale' AND ref=?", o.id)) move(c, o.branch_id, m.ingredient_id, 'return', -m.qty, { value: -m.value, ref: o.id });
-      run("UPDATE orders SET status='refunded', refund_note=?, refunded_by=?, refunded_at=?, cogs=? WHERE id=?", text(b.note, 200), c.user.id, new Date().toISOString(), b.restock ? 0 : o.cogs, o.id);
+      run("UPDATE orders SET status='refunded', refund_note=?, refunded_by=?, refunded_at=?, cogs=?, refund_shift_id=? WHERE id=?", text(b.note, 200), c.user.id, new Date().toISOString(), b.restock ? 0 : o.cogs, shift?.id ?? null, o.id);
+      return { ok: true };
+    }],
+
+    // ---- day open and close ----
+    'GET /api/shift': [ALL, c => {
+      const branch = branchFor(c, c.query.get('branch') ? Number(c.query.get('branch')) : null), s = openShift(branch);
+      if (!s) return { open: null, last_left: lastLeft(branch) };
+      const d = shiftDetail(s), moves = all('SELECT m.*, u.name AS user FROM drawer_moves m JOIN users u ON u.id=m.user_id WHERE shift_id=? ORDER BY m.id DESC', s.id);
+      // The cashier counts the drawer without being told what it should hold.
+      const { id, day, opened_at, opened_name, opening, orders } = d;
+      return { open: { ...(c.user.role === 'cashier' ? { id, day, opened_at, opened_name, opening, orders } : d), moves, late: day < today() } };
+    }],
+    'GET /api/shifts': [MANAGE, c => {
+      const f = branchFilter(c);
+      return all(`SELECT * FROM shifts WHERE ${f.sql} AND (closed_at IS NULL OR day BETWEEN ? AND ?) ORDER BY id DESC`, ...f.args, ...range(c)).map(shiftDetail);
+    }],
+    'POST /api/shift/open': [ALL, (c, b) => {
+      const branch = activeBranch(c, b.branch_id);
+      if (openShift(branch)) fail('shift_open', 409);
+      return { id: insert('INSERT INTO shifts(branch_id,day,opened_at,opened_by,carried,opening) VALUES(?,?,?,?,?,?)', branch, today(), new Date().toISOString(), c.user.id, lastLeft(branch), int(b.opening)) };
+    }],
+    'POST /api/shift/cash': [ALL, (c, b) => {
+      const s = needShift(branchFor(c, b.branch_id)), amount = int(b.amount, 1) * (oneOf(b.kind, ['in', 'out']) === 'in' ? 1 : -1);
+      return { id: insert('INSERT INTO drawer_moves(shift_id,amount,note,user_id,at) VALUES(?,?,?,?,?)', s.id, amount, text(b.note, 200), c.user.id, new Date().toISOString()) };
+    }],
+    'POST /api/shift/close': [ALL, (c, b) => {
+      const s = owned(c, 'shifts', b.id), counted = int(b.counted), left = int(b.left);
+      if (s.closed_at) fail('shift_closed', 409);
+      if (left > counted) fail('left_too_much');
+      const totals = shiftTotals(s);
+      run('UPDATE shifts SET closed_at=?, closed_by=?, expected=?, counted=?, left_in=?, note=?, totals=? WHERE id=?', new Date().toISOString(), c.user.id, totals.expected, counted, left, text(b.note, 200, false), JSON.stringify(totals), s.id);
+      return shiftDetail(get('SELECT * FROM shifts WHERE id=?', s.id));
+    }],
+    // A mistyped count can be put right; the note keeps what it was before.
+    'POST /api/shift/recount': [MANAGE, (c, b) => {
+      const s = owned(c, 'shifts', b.id), counted = int(b.counted);
+      if (!s.closed_at) fail('shift_open', 409);
+      if (s.left_in > counted) fail('left_too_much');
+      run('UPDATE shifts SET counted=?, note=? WHERE id=?', counted, `${text(b.note, 200)} (${s.counted / 100} → ${counted / 100}، ${c.user.name})${s.note ? ' · ' + s.note : ''}`, s.id);
       return { ok: true };
     }],
 
@@ -346,7 +405,7 @@ export function createApp({ file = ':memory:', secure = false, setupCode = rando
       return all(`SELECT e.*, u.name AS user FROM expenses e JOIN users u ON u.id=e.user_id WHERE ${f.sql.replace('branch_id', 'e.branch_id')} AND day BETWEEN ? AND ? ORDER BY day DESC, e.id DESC`, ...f.args, ...range(c));
     }],
     'POST /api/expenses': [MANAGE, (c, b) => ({
-      id: insert('INSERT INTO expenses(branch_id,category,amount,day,note,user_id) VALUES(?,?,?,?,?,?)', activeBranch(c, b.branch_id),
+      id: insert('INSERT INTO expenses(shift_id,branch_id,category,amount,day,note,user_id) VALUES(?,?,?,?,?,?,?)', b.from_drawer === true ? needShift(branchFor(c, b.branch_id)).id : null, activeBranch(c, b.branch_id),
         oneOf(b.category, ['rent', 'salaries', 'utilities', 'marketing', 'maintenance', 'other']), int(b.amount, 1), pastDay(b.day), text(b.note, 200, false), c.user.id)
     })],
     'POST /api/expenses/void': [MANAGE, (c, b) => { run('UPDATE expenses SET voided=1 WHERE id=?', owned(c, 'expenses', b.id).id); return { ok: true }; }],
@@ -361,11 +420,12 @@ export function createApp({ file = ':memory:', secure = false, setupCode = rando
       const expenses = all(`SELECT category, SUM(amount) AS total FROM expenses WHERE ${w} AND voided=0 GROUP BY category ORDER BY total DESC`, ...a);
       const losses = Math.round(-get(`SELECT COALESCE(SUM(value),0) AS v FROM stock_moves WHERE ${w} AND kind IN ('waste','count')`, ...a).v);
       const prep = Math.round(-get(`SELECT COALESCE(SUM(value),0) AS v FROM stock_moves WHERE ${w} AND kind='prep'`, ...a).v);
+      const cash_diff = get(`SELECT COALESCE(SUM(counted-expected),0) AS v FROM shifts WHERE ${w} AND closed_at IS NOT NULL`, ...a).v;
       const past = get(`SELECT COALESCE(SUM(sales),0) AS sales, COALESCE(SUM(orders),0) AS orders FROM history WHERE ${w}`, ...a);
       const brought = !f.args.length && get('SELECT (SELECT COALESCE(SUM(opening),0) FROM suppliers)-(SELECT COALESCE(SUM(amount),0) FROM supplier_payments) AS v').v || 0;
       const net = t.sales - t.tax, spent = expenses.reduce((s, e) => s + e.total, 0);
       return {
-        ...t, past, net, prep, losses, expenses, expenses_total: spent, gross_profit: net - t.cogs - prep, profit: net - t.cogs - prep - t.app_fees - losses - spent,
+        ...t, past, net, prep, losses, cash_diff, expenses, expenses_total: spent, gross_profit: net - t.cogs - prep, profit: net - t.cogs - prep - t.app_fees - losses - spent + cash_diff,
         days: all(`SELECT day, SUM(total) AS total, SUM(orders) AS orders FROM (SELECT day, total, 1 AS orders FROM orders WHERE ${w} AND status='paid' UNION ALL SELECT day, sales, orders FROM history WHERE ${w}) GROUP BY day ORDER BY day`, ...a, ...a),
         products: all(`SELECT product_id, MAX(i.name_en) AS name_en, MAX(i.name_ar) AS name_ar, SUM(i.qty) AS qty, SUM(i.total) AS total FROM order_items i JOIN orders o ON o.id=i.order_id WHERE ${w} AND status='paid' GROUP BY product_id ORDER BY qty DESC LIMIT 10`, ...a),
         payments: all(`SELECT payment, SUM(total) AS total, COUNT(*) AS orders FROM orders WHERE ${w} AND status='paid' GROUP BY payment ORDER BY total DESC`, ...a),
