@@ -1,0 +1,9 @@
+data/
+node_modules/
+*.log
+.env
+
+# Easacc copies hold real shop numbers
+*.html
+*.xlsx
+!public/index.html
