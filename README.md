@@ -63,6 +63,15 @@ On another host, run it behind an HTTPS web server that sets `X-Forwarded-For`, 
 | Safe balance, move money from the safe to a bank | – | Own branch | All |
 | Approve purchase orders, bank accounts, starting balances, counts, money arrived, transfer stock, menu, coupons, customer credit limits, staff, branches, warehouses, settings | – | – | Yes |
 
+## Item photos
+
+Every item shows a picture on the cashier screen. Until it has a photo, a drawing is made from its name and category.
+
+- One item: **Menu and photos**, **Edit**, **Add a photo**.
+- Many at once: name each file after its item (`Peach Tea.jpg`), then **Add many photos**. You check the matches before saving. Items that share a name in several categories get the same photo; put the category first (`MILK Blueberry.jpg`) to choose one.
+
+Photos are cut to a square and shrunk in the browser, kept in the database, and included in backups. Only the owner can change them.
+
 ## How the numbers work
 
 - Prices include tax. The tax rate starts at 0%; set yours under Settings.
