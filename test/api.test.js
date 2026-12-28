@@ -302,6 +302,96 @@ test('day close: cash count, refunds, expenses, blind count and corrections', as
   assert.equal((await s.manager('shift/recount', { id: 2, counted: 1, note: 'x' })).status, 403); // another branch
 });
 
+test('safes and banks: every movement reaches its balance, and corrections follow', async t => {
+  const s = await shop(); t.after(s.stop);
+  const { id: bank } = await s.owner('accounts', { name: 'Bank', kind: 'bank', active: true });
+  const all = async () => s.owner('money'), bal = async id => (await all()).accounts.find(a => a.id === id).balance;
+  const safe = (await all()).accounts.find(a => a.branch_id === 1).id, far = (await all()).accounts.find(a => a.branch_id === 2).id;
+  assert.equal((await all()).accounts.length, 3);
+  const ok = async p => { const r = await p; assert.equal(r.error, undefined); return r; };
+
+  // Starting balance is not profit; a later difference is, and only in its own branch.
+  await ok(s.owner('money/count', { account_id: safe, actual: 100000 }));
+  await ok(s.owner('money/count', { account_id: bank, actual: 500000 }));
+  assert.equal((await report(s)).profit, 0);
+  const miss = await ok(s.owner('money/count', { account_id: safe, actual: 99000 }));
+  assert.equal(miss.diff, -1000);
+  assert.deepEqual([(await report(s)).cash_diff, (await s.owner(`report?from=${s.day}&to=${s.day}&branch=2`)).cash_diff], [-1000, 0]);
+  await ok(s.owner('money/void', { id: 'm' + miss.id }));
+  assert.deepEqual([await bal(safe), (await report(s)).cash_diff], [100000, 0]);
+
+  // Expenses and suppliers, from the safe, the drawer, or before balances were kept.
+  const spent = { branch_id: 1, category: 'other', day: s.day, note: '', amount: 700 };
+  const e = await ok(s.manager('expenses', { ...spent, account_id: safe }));
+  assert.equal(await bal(safe), 99300);
+  await ok(s.manager('expenses/void', { id: e.id }));
+  await ok(s.manager('expenses', { ...spent, account_id: null }));
+  assert.equal(await bal(safe), 100000);
+  assert.equal((await s.manager('expenses', { ...spent, day: '2020-01-01', account_id: safe })).error, 'before_count');
+  for (const id of [bank, far]) assert.equal((await s.manager('expenses', { ...spent, account_id: id })).status, 403);
+  const buy = { branch_id: 1, supplier_id: s.supplier_id, day: s.day, items: [{ ingredient_id: 9, qty: 10, cost: 5000 }], paid: 2000 };
+  const p = await ok(s.manager('purchases', { ...buy, account_id: safe }));
+  await ok(s.manager('purchases/pay', { id: p.id, amount: 1000, from_drawer: true }));
+  let open = (await s.owner('shift?branch=1')).open;
+  assert.deepEqual([await bal(safe), open.suppliers, open.expected], [98000, 1000, -1000]);
+
+  // The drawer and the safe pass cash to each other; the shift hands over the rest.
+  await ok(s.cashier('shift/cash', { branch_id: 1, kind: 'in', amount: 3000, note: 'change', safe: true }));
+  await ok(s.cashier('shift/cash', { branch_id: 1, kind: 'out', amount: 500, note: 'x', safe: true }));
+  await ok(s.cashier('shift/cash', { branch_id: 1, kind: 'out', amount: 100, note: 'ice' }));
+  assert.equal(await bal(safe), 98000 - 3000 + 500);
+  open = (await s.owner('shift?branch=1')).open;
+  assert.equal(open.expected, 1400);
+  await ok(s.cashier('shift/close', { id: open.id, counted: 1400, left: 400 }));
+  assert.equal(await bal(safe), 96500);
+  await ok(s.manager('shift/recount', { id: open.id, counted: 1300, note: 'typo' }));
+  assert.equal(await bal(safe), 96400);
+  // Cancelling the purchase returns the safe's part, and the closed drawer should have held 1000 more.
+  await ok(s.manager('purchases/void', { id: p.id }));
+  const row = (await s.owner(`shifts?from=${s.day}&to=${s.day}`)).rows.find(x => x.id === open.id);
+  assert.deepEqual([await bal(safe), row.expected, row.suppliers], [98400, 2400, 0]);
+
+  // Transfers move both sides or neither. A manager can only send from the own safe to a company account.
+  await ok(s.manager('money/transfer', { from: safe, to: bank, amount: 8400 }));
+  assert.deepEqual([await bal(safe), await bal(bank)], [90000, 508400]);
+  assert.equal((await s.manager('money/transfer', { from: safe, to: far, amount: 1 })).status, 403);
+  assert.equal((await s.manager('money/transfer', { from: bank, to: safe, amount: 1 })).status, 403);
+  assert.equal((await s.owner('money/transfer', { from: safe, to: safe, amount: 1 })).error, 'same_account');
+  const range = `&from=${s.day}&to=${s.day}`, led = await s.owner(`money/ledger?account=${bank}${range}`);
+  await ok(s.owner('money/void', { id: led.rows.find(x => x.kind === 'transfer').id }));
+  assert.deepEqual([await bal(safe), await bal(bank)], [98400, 500000]);
+
+  // Card and app money waits until it arrives; the fee is a cost of the whole shop.
+  const app = (await s.owner('apps', { name: 'Fast', percent: 20, fixed: 0, active: true })).id;
+  await ok(s.owner('shift/open', { branch_id: 1, opening: 400 }));
+  const card = await ok(s.cashier('orders', sale(s, { payment: 'card' })));
+  const online = await ok(s.cashier('orders', sale(s, { type: 'delivery', app_id: app, payment: 'app' })));
+  const onDoor = await ok(s.cashier('orders', sale(s, { type: 'delivery', app_id: app, payment: 'cash' })));
+  const due = async m => (await all()).awaiting.find(x => x.method === m).due, cut = Math.round(online.total * .2);
+  assert.deepEqual([await due('card'), await due('app')], [card.total, online.total - cut * 2]);
+  assert.equal(onDoor.total, online.total);
+  const before = (await report(s)).profit;
+  assert.equal((await s.owner('money/settle', { method: 'card', account_id: bank, amount: card.total, fee: 1 })).error, 'too_much_settled');
+  const got = await ok(s.owner('money/settle', { method: 'card', account_id: bank, amount: card.total - 200, fee: 200 }));
+  assert.deepEqual([await due('card'), await bal(bank), (await report(s)).profit], [0, 500000 + card.total - 200, before - 200]);
+  assert.equal((await s.owner(`report?from=${s.day}&to=${s.day}&branch=1`)).bank_fees, 0);
+  await ok(s.owner('money/void', { id: 't' + got.id }));
+  assert.equal(await due('card'), card.total);
+
+  // The statement adds up to the balance, and each role sees only what it may.
+  const st = await s.manager(`money/ledger?account=${safe}${range}`);
+  assert.equal(st.rows[0].kind, 'opening'); // in the order things happened
+  assert.equal(st.before + st.rows.filter(r => !r.off).reduce((x, r) => x + r.amount, 0), await bal(safe));
+  assert.deepEqual((await s.manager('money')).accounts.map(a => a.id), [safe]);
+  assert.equal((await s.manager('money')).payable, undefined);
+  assert.equal((await s.manager(`money/ledger?account=${bank}${range}`)).status, 403);
+  for (const path of ['money/count', 'money/move', 'money/settle', 'money/void', 'accounts']) assert.equal((await s.manager(path, { account_id: safe })).status, 403);
+  assert.equal((await s.cashier('money')).status, 403);
+  assert.deepEqual((await s.cashier('bootstrap')).accounts, []);
+  assert.equal((await s.owner('accounts', { id: bank, name: 'Bank', kind: 'bank', active: false })).error, 'account_not_empty');
+  assert.equal((await s.owner('accounts', { id: safe, name: 'x', kind: 'bank', active: true })).error, 'invalid_choice');
+});
+
 test('a database from the first version is upgraded without losing orders', () => {
   const dir = mkdtempSync(join(tmpdir(), 'tlab-')), file = join(dir, 'x.db');
   try {
@@ -317,6 +407,8 @@ test('a database from the first version is upgraded without losing orders', () =
       const db = openDb(file);
       const { type, total } = db.prepare('SELECT * FROM orders WHERE id=7').get();
       assert.deepEqual([type, total], ['dine_in', 100]);
+      assert.equal(db.prepare('SELECT COUNT(*) AS n FROM accounts').get().n, 1); // one safe, made once
+      db.prepare('SELECT * FROM ledger').all();
       for (const [table, column] of [['orders', 'shift_id'], ['orders', 'refund_shift_id'], ['expenses', 'shift_id']]) db.prepare(`SELECT ${column} FROM ${table}`).all();
       assert.match(db.prepare("SELECT sql FROM sqlite_master WHERE name='order_items'").get().sql, /REFERENCES orders\(id\)/);
       assert.equal(db.prepare('PRAGMA foreign_keys').get().foreign_keys, 1);

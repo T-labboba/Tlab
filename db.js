@@ -59,7 +59,23 @@ CREATE TABLE IF NOT EXISTS purchase_items(purchase_id INTEGER NOT NULL REFERENCE
 CREATE TABLE IF NOT EXISTS payments(id INTEGER PRIMARY KEY, purchase_id INTEGER NOT NULL REFERENCES purchases(id), amount INTEGER NOT NULL, day TEXT NOT NULL, user_id INTEGER NOT NULL REFERENCES users(id));
 CREATE TABLE IF NOT EXISTS expenses(id INTEGER PRIMARY KEY, branch_id INTEGER NOT NULL REFERENCES branches(id), category TEXT NOT NULL, amount INTEGER NOT NULL,
   day TEXT NOT NULL, note TEXT NOT NULL DEFAULT '', voided INTEGER NOT NULL DEFAULT 0, user_id INTEGER NOT NULL REFERENCES users(id), shift_id INTEGER REFERENCES shifts(id));
+CREATE TABLE IF NOT EXISTS accounts(id INTEGER PRIMARY KEY, name TEXT NOT NULL, kind TEXT NOT NULL CHECK(kind IN ('safe','bank')), branch_id INTEGER UNIQUE REFERENCES branches(id), active INTEGER NOT NULL DEFAULT 1);
+CREATE TABLE IF NOT EXISTS money_moves(id INTEGER PRIMARY KEY, account_id INTEGER NOT NULL REFERENCES accounts(id), kind TEXT NOT NULL, amount INTEGER NOT NULL, peer_id INTEGER REFERENCES accounts(id), pair INTEGER,
+  note TEXT NOT NULL, voided INTEGER NOT NULL DEFAULT 0, user_id INTEGER NOT NULL REFERENCES users(id), day TEXT NOT NULL, at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS settlements(id INTEGER PRIMARY KEY, account_id INTEGER NOT NULL REFERENCES accounts(id), method TEXT NOT NULL CHECK(method IN ('card','wallet','app')), app_id INTEGER REFERENCES apps(id),
+  amount INTEGER NOT NULL, fee INTEGER NOT NULL, note TEXT NOT NULL, voided INTEGER NOT NULL DEFAULT 0, user_id INTEGER NOT NULL REFERENCES users(id), day TEXT NOT NULL, at TEXT NOT NULL);
+CREATE TRIGGER IF NOT EXISTS branch_safe AFTER INSERT ON branches BEGIN INSERT INTO accounts(name,kind,branch_id) VALUES('','safe',NEW.id); END;
+INSERT INTO accounts(name,kind,branch_id) SELECT '','safe',id FROM branches WHERE id NOT IN (SELECT branch_id FROM accounts WHERE branch_id IS NOT NULL);
 `;
+// Every movement of a safe or bank account, read from where it was recorded. Balances are sums of this, so a correction anywhere is a correction here.
+const LEDGER = `DROP VIEW IF EXISTS ledger; CREATE VIEW ledger AS
+  SELECT 'm'||id AS id, account_id, kind, amount, day, at, peer_id AS detail, note, user_id, NULL AS branch_id, voided AS off FROM money_moves
+  UNION ALL SELECT 't'||id, account_id, 'settle', amount, day, at, COALESCE((SELECT name FROM apps WHERE id=app_id), method), note, user_id, NULL, voided FROM settlements
+  UNION ALL SELECT 's'||id, account_id, 'shift', counted-left_in, day, closed_at, id, '', closed_by, branch_id, 0 FROM shifts WHERE account_id IS NOT NULL AND counted<>left_in
+  UNION ALL SELECT 'd'||d.id, d.account_id, 'drawer', -d.amount, s.day, d.at, NULL, d.note, d.user_id, s.branch_id, 0 FROM drawer_moves d JOIN shifts s ON s.id=d.shift_id WHERE d.account_id IS NOT NULL
+  UNION ALL SELECT 'e'||id, account_id, 'expense', -amount, day, at, category, note, user_id, branch_id, voided FROM expenses WHERE account_id IS NOT NULL
+  UNION ALL SELECT 'p'||p.id, p.account_id, 'supplier', -p.amount, p.day, p.at, s.name, u.invoice_no, p.user_id, u.branch_id, u.voided FROM payments p JOIN purchases u ON u.id=p.purchase_id JOIN suppliers s ON s.id=u.supplier_id WHERE p.account_id IS NOT NULL
+  UNION ALL SELECT 'o'||p.id, p.account_id, 'supplier', -p.amount, p.day, p.at, s.name, '', p.user_id, NULL, 0 FROM supplier_payments p JOIN suppliers s ON s.id=p.supplier_id WHERE p.account_id IS NOT NULL;`;
 
 export const DEFAULTS = { shop_name: 'T-Lab Boba', currency: 'EGP', timezone: 'Africa/Cairo', tax_rate: '0', day_start_hour: '0', receipt_note: '', delivery_fees: '' };
 
@@ -84,8 +100,11 @@ export function openDb(file) {
   upgrade(db);
   db.exec(SCHEMA);
   // Columns added after a shop was already set up.
-  for (const [table, column] of [['orders', 'shift_id'], ['orders', 'refund_shift_id'], ['expenses', 'shift_id']])
-    if (!db.prepare(`PRAGMA table_info(${table})`).all().some(c => c.name === column)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} INTEGER REFERENCES shifts(id)`);
+  for (const [table, column] of [['orders', 'shift_id'], ['orders', 'refund_shift_id'], ['expenses', 'shift_id'], ['payments', 'shift_id'], ...['expenses', 'payments', 'supplier_payments', 'drawer_moves', 'shifts'].map(x => [x, 'account_id'])])
+    if (!db.prepare(`PRAGMA table_info(${table})`).all().some(c => c.name === column)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} INTEGER REFERENCES ${column === 'account_id' ? 'accounts' : 'shifts'}(id)`);
+  for (const table of ['expenses', 'payments', 'supplier_payments'])
+    if (!db.prepare(`PRAGMA table_info(${table})`).all().some(c => c.name === 'at')) db.exec(`ALTER TABLE ${table} ADD COLUMN at TEXT NOT NULL DEFAULT ''`);
+  db.exec(LEDGER);
   db.exec('CREATE INDEX IF NOT EXISTS orders_shift ON orders(shift_id)');
   db.exec('PRAGMA foreign_keys=ON');
   const put = db.prepare('INSERT OR IGNORE INTO settings VALUES(?,?)');

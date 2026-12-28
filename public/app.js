@@ -157,7 +157,7 @@ function importedDialog(r, more, failed) {
 }
 
 // ---- frame ----
-const VIEWS = { home: [homeView, 'manager'], shift: [shiftView, 'cashier'], pos: [posView, 'cashier'], prep: [prepView, 'cashier'], orders: [ordersView, 'cashier'], stock: [stockView, 'manager'], purchases: [purchasesView, 'manager'], expenses: [expensesView, 'manager'], reports: [reportsView, 'manager'], menu: [menuView, 'owner'], settings: [settingsView, 'owner'] };
+const VIEWS = { home: [homeView, 'manager'], shift: [shiftView, 'cashier'], pos: [posView, 'cashier'], prep: [prepView, 'cashier'], orders: [ordersView, 'cashier'], stock: [stockView, 'manager'], purchases: [purchasesView, 'manager'], expenses: [expensesView, 'manager'], money: [moneyView, 'manager'], reports: [reportsView, 'manager'], menu: [menuView, 'owner'], settings: [settingsView, 'owner'] };
 const RANK = { cashier: 0, manager: 1, owner: 2 };
 const allowed = v => VIEWS[v] && RANK[S.user.role] >= RANK[VIEWS[v][1]];
 let view, renderId = 0;
@@ -167,7 +167,7 @@ async function render() {
   view = allowed(v) ? v : S.user.role === 'cashier' ? 'pos' : 'home';
   const id = ++renderId, body = h('div', null, h('p', { class: 'empty' }, t('loading')));
   document.title = `${t(view)} · ${S.settings.shop_name}`;
-  const pickBranch = S.branches.length > 1 && !['menu', 'settings'].includes(view)
+  const pickBranch = S.branches.length > 1 && !['menu', 'settings', 'money'].includes(view)
     ? h('select', { 'aria-label': t('branch'), onchange: e => { branch = Number(e.target.value) || null; keep(); render(); } }, h('option', { value: '' }, t('all_branches')), on(S.branches).map(b => h('option', { value: b.id, selected: b.id === branch }, nm(b))))
     : S.user.role !== 'owner' && h('span', { class: 'hint' }, nm(S.branches[0]));
   const tools = h('div', { class: 'row wrap' });
@@ -318,7 +318,7 @@ function shiftReceipt(s, cancel = 'close') {
   const r = (a, v, bold) => h('div', { class: 'r' }, h(bold ? 'b' : 'span', null, a), h(bold ? 'b' : 'span', null, money(v))), some = (k, v) => v !== 0 && r(t(k), v);
   dialog(`${t('close_day')} #${s.id}`, h('div', { class: 'receipt' }, h('h2', null, S.settings.shop_name), h('p', { class: 'c' }, `${nm(s, 'branch')} · ${t('shift_no')} #${s.id}`), h('p', { class: 'c' }, h('bdi', null, s.day)), h('p', { class: 'c' }, h('bdi', null, `${clock(s.opened_at)} – ${clock(s.closed_at)}`)), h('p', { class: 'c' }, `${t('cashier')}: ${s.closed_name}`), h('hr'),
     h('div', { class: 'r' }, t('invoices'), h('span', null, n(s.orders))), ['cash', 'card', 'wallet', 'app'].map(x => some('p_' + x, s.paid[x] || 0)), r(t('sales'), s.sales, true), some('discounts', s.discounts), some('refunded', -s.refunds), h('hr'),
-    r(t('opening_cash'), s.opening), r(t('cash_sales'), s.paid.cash || 0), some('cash_refunds', -s.cash_refunds), some('cash_in', s.cash_in), some('cash_out', -s.cash_out), some('drawer_expenses', -s.expenses), r(t('expected_cash'), s.expected, true), r(t('counted_cash'), s.counted, true), h('div', { class: 'r' }, h('b', null, t('difference')), signed(s.counted - s.expected)), h('hr'),
+    r(t('opening_cash'), s.opening), r(t('cash_sales'), s.paid.cash || 0), some('cash_refunds', -s.cash_refunds), some('cash_in', s.cash_in), some('cash_out', -s.cash_out), some('drawer_expenses', -s.expenses), some('drawer_suppliers', -(s.suppliers || 0)), r(t('expected_cash'), s.expected, true), r(t('counted_cash'), s.counted, true), h('div', { class: 'r' }, h('b', null, t('difference')), signed(s.counted - s.expected)), h('hr'),
     r(t('left_in'), s.left_in), r(t('handed'), s.counted - s.left_in, true), s.note && h('p', null, s.note)),
     { cancel: t(cancel), extra: btn(t('print'), () => print(), cancel === 'close' ? '' : 'primary') });
 }
@@ -335,7 +335,7 @@ async function shiftView(tools) {
   const b = oneBranch(), staff = S.user.role !== 'cashier', out = [];
   if (b) {
     const { open: s, last_left } = await api('shift?branch=' + b);
-    const move = kind => () => formDialog(t(kind === 'in' ? 'cash_in' : 'cash_out'), [{ k: 'amount', type: 'money', label: t('amount') }, { k: 'note', label: t('reason'), hint: kind === 'out' ? t('cash_out_hint') : null }], async v => { await api('shift/cash', { branch_id: b, kind, ...v }); await saved(false); });
+    const move = kind => () => formDialog(t(kind === 'in' ? 'cash_in' : 'cash_out'), [{ k: 'amount', type: 'money', label: t('amount') }, { k: 'note', label: t('reason'), hint: kind === 'out' ? t('cash_out_hint') : null }, { k: 'safe', type: 'check', label: t(kind === 'in' ? 'from_safe' : 'to_safe'), value: 0 }], async v => { await api('shift/cash', { branch_id: b, kind, ...v }); await saved(false); });
     out.push(!s ? closedCard(last_left) : card(`${t('day_open')} · ${dayName(s.day)}`, [btn(t('cash_in'), move('in')), btn(t('cash_out'), move('out')), btn(t('close_day'), () => closeDialog(s), 'primary')],
       s.late && h('p', { class: 'note' }, `${t('shift_late')} ${dayName(s.day)}.`),
       totals([[t('opened_by'), [h('bdi', null, s.opened_name), ' · ', h('bdi', null, clock(s.opened_at))]], [t('opening_cash'), money(s.opening)], [t('invoices'), n(s.orders)], ...(staff ? [[t('sales'), money(s.sales)], [t('expected_cash'), money(s.expected)]] : [])]),
@@ -416,6 +416,66 @@ function periodPicker(tools) {
   tools.firstChild.style.marginBottom = 0;
 }
 
+// ---- where a payment comes from ----
+const accountName = a => (a?.branch_id ? `${t('safe')} · ${nm(find(S.branches, a.branch_id))}` : a?.name || '');
+function sourceField(b) {
+  const mine = on(S.accounts).filter(a => (S.user.role === 'owner' ? !a.branch_id || !b || a.branch_id === b : a.branch_id === b));
+  return { k: 'source', type: 'select', label: t('paid_from'), hint: t('source_hint'), value: mine[0]?.id, options: [...mine.map(a => [a.id, accountName(a)]), ...(b ? [['drawer', t('drawer')]] : []), ['before', t('paid_before')]] };
+}
+const withSource = ({ source, ...v }) => ({ ...v, from_drawer: source === 'drawer', account_id: Number(source) || null });
+
+// ---- safes and banks ----
+let account = null;
+const accountOptions = list => on(list).map(a => [a.id, accountName(a)]);
+const post = (path, extra = {}) => async v => { await api(path, { ...extra, ...v }); await saved(false); };
+function transferDialog(from) {
+  const to = accountOptions(S.accounts).filter(([id]) => id !== from);
+  if (!to.some(([id]) => id !== from)) return toast(t('need_account'));
+  const owner = S.user.role === 'owner', bank = S.accounts.find(a => a.active && a.kind === 'bank' && a.id !== from);
+  formDialog(t('move_money'), [{ k: 'from', type: 'select', num: true, label: t('from'), options: owner ? accountOptions(S.accounts) : accountOptions(S.accounts).filter(([id]) => id === from), value: from }, { k: 'to', type: 'select', num: true, label: t('to'), options: owner ? accountOptions(S.accounts) : to, value: bank?.id ?? to[0][0] }, { k: 'amount', type: 'money', label: t('amount') }, { k: 'note', label: t('note'), optional: true }], post('money/transfer'), { action: t('move_money') });
+}
+const accountDialog = a => formDialog(a ? accountName(a) : t('add_account'), [{ k: 'name', label: t('name'), hint: t('account_hint'), value: a?.name }, { k: 'kind', type: 'select', label: t('type'), options: ['bank', 'safe'].map(x => [x, t('a_' + x)]), value: a?.kind }, activeField(a)], async v => { await api('accounts', { id: a?.id, ...v }); await saved(); });
+function countDialog(a) {
+  formDialog(`${t(a.counted ? 'count_account' : 'set_balance')} · ${accountName(a)}`, [{ k: 'actual', type: 'money', label: t('actual_balance'), hint: a.counted ? [t('system_balance'), ' ', money(a.balance)] : t('set_balance_hint') }, { k: 'note', label: t('note'), optional: true }], post('money/count', { account_id: a.id }));
+}
+function settleDialog(x, accounts) {
+  const banks = accounts.filter(a => !a.branch_id && a.active), label = x.name || t('p_' + x.method);
+  if (!banks.length) return toast(t('need_account'));
+  formDialog(`${t('record_arrival')} · ${label}`, [{ k: 'amount', type: 'money', label: t('arrived'), hint: [t('awaiting'), ' ', money(x.due)] }, { k: 'fee', type: 'money', label: t('fee'), hint: t('fee_hint'), value: 0 }, { k: 'account_id', type: 'select', num: true, label: t('into'), options: accountOptions(banks), value: banks.find(a => a.kind === 'bank')?.id }, { k: 'note', label: t('note'), optional: true }], post('money/settle', { method: x.method, app_id: x.app_id }));
+}
+async function moneyView(tools) {
+  const d = await api('money'), owner = S.user.role === 'owner';
+  if (!owner) account = d.accounts[0].id;
+  const a = d.accounts.find(x => x.id === account);
+  if (a) return accountView(tools, a, owner);
+  account = null;
+  const sum = f => d.accounts.filter(f).reduce((s, x) => s + x.balance, 0), safes = sum(x => x.kind === 'safe'), banks = sum(x => x.kind === 'bank'), due = d.awaiting.reduce((s, x) => s + x.due, 0);
+  const stat = (l, v) => h('div', { class: 'card' }, h('span', null, l), h('b', null, money(v))), unset = on(d.accounts).filter(x => !x.counted).length;
+  tools.append(btn(t('move_money'), () => transferDialog(d.accounts[0].id)));
+  const value = [[t('safes'), safes], [t('banks'), banks], [t('in_drawers'), d.drawers], [t('awaiting'), due], [t('stock_value'), d.stock], [t('suppliers'), -d.payable], [t('shop_value'), safes + banks + d.drawers + due + d.stock - d.payable, 1]];
+  return [h('div', { class: 'stats' }, stat(t('safes'), safes), stat(t('banks'), banks), stat(t('in_drawers'), d.drawers), stat(t('awaiting'), due)),
+    unset > 0 && h('p', { class: 'note gap' }, t('unset_note'), ' ', n(unset)),
+    card(t('accounts'), btn(t('add_account'), () => accountDialog()), table([t('name'), { end: t('account_balance') }, t('type'), t('last_count'), { end: t('action') }], d.accounts.filter(x => x.active || x.balance).map(x => [accountName(x), x.balance < 0 ? h('span', { class: 'tag bad' }, money(x.balance)) : money(x.balance), t('a_' + x.kind), x.counted ? dayName(x.counted) : h('span', { class: 'tag warn' }, t('not_set')), h('div', { class: 'row' }, !x.counted && btn(t('set_balance'), () => countDialog(x), 'small'), btn(t('view'), () => { account = x.id; render(); }, 'small'))]), '')),
+    h('div', { class: 'halves' },
+      card(t('awaiting'), null, h('p', { class: 'hint' }, t('awaiting_hint')), table([t('payment'), { end: t('amount') }, { end: t('action') }], d.awaiting.filter(x => x.due).map(x => [x.name || t('p_' + x.method), money(x.due), x.due > 0 && btn(t('record_arrival'), () => settleDialog(x, d.accounts), 'small')]), t('nothing_awaiting'))),
+      card(t('shop_value'), null, unset > 0 && h('p', { class: 'note' }, t('value_partial')), h('table', { class: 'pl' }, h('tbody', null, value.map(([l, v, bold]) => h('tr', { class: bold ? 't' : null }, h('td', null, l), h('td', null, money(v)))))), h('p', { class: 'hint' }, t('value_hint'))))];
+}
+async function accountView(tools, a, owner) {
+  periodPicker(tools);
+  const [from, to] = dates(), { before, rows } = await api(`money/ledger?account=${a.id}&from=${from}&to=${to}`);
+  const detail = r => (r.kind === 'expense' ? t('x_' + r.detail) : r.kind === 'settle' ? (['card', 'wallet'].includes(r.detail) ? t('p_' + r.detail) : r.detail) : r.kind === 'shift' ? `#${r.detail}` : r.kind === 'transfer' ? accountName(find(S.accounts, Number(r.detail))) : r.detail || '');
+  let run = before; const live = rows.filter(r => !r.off), side = f => live.filter(f).reduce((s, r) => s + Math.abs(r.amount), 0);
+  const move = kind => () => formDialog(t(kind === 'in' ? 'deposit' : 'withdraw'), [{ k: 'amount', type: 'money', label: t('amount') }, { k: 'note', label: t('reason'), hint: t(kind === 'in' ? 'deposit_hint' : 'withdraw_hint') }], post('money/move', { account_id: a.id, kind }));
+  const body = rows.map(r => {
+    if (!r.off) run += r.amount;
+    return { off: r.off, cells: [dayName(r.day), t('m_' + r.kind), [h('bdi', { style: null }, detail(r)), r.note && h('small', { class: 'sub' }, r.note)], r.branch_id && !a.branch_id ? nm(find(S.branches, r.branch_id)) : '', r.user, r.amount > 0 ? money(r.amount) : '', r.amount < 0 ? money(-r.amount) : '', r.off ? h('span', { class: 'tag off' }, t('cancelled')) : money(run), owner && !r.off && /^[mt]/.test(r.id) && btn(t('cancel'), () => confirmDialog(t('cancel_move'), t('cancel_move_q'), t('cancel_move'), () => post('money/void')({ id: r.id })), 'small danger')] };
+  });
+  return card([accountName(a), ' ', !a.active && activeTag(a)], [owner && btn(t('all_accounts'), () => { account = null; render(); }), owner && !a.branch_id && btn(t('edit'), () => accountDialog(a)), ...(a.active ? [owner && btn(t('deposit'), move('in')), owner && btn(t('withdraw'), move('out')), btn(t('move_money'), () => transferDialog(a.id)), owner && btn(t(a.counted ? 'count_account' : 'set_balance'), () => countDialog(a), 'primary')] : [])],
+    !a.counted && h('p', { class: 'note' }, t(owner ? 'set_balance_hint' : 'ask_balance')),
+    totals([[t('balance_now'), money(a.balance)], [t('balance_before'), money(before)], [t('money_in'), money(side(r => r.amount > 0))], [t('money_out'), money(side(r => r.amount < 0))], [t('balance_after'), money(run)]]),
+    table([t('day'), t('type'), t('details'), a.branch_id ? '' : t('branch'), t('by'), { end: t('money_in') }, { end: t('money_out') }, { end: t('account_balance') }, { end: '' }], body, t('no_moves')));
+}
+
 // ---- purchases and suppliers ----
 const branchCell = id => (S.branches.length > 1 && !branch ? [nm(find(S.branches, id))] : []);
 const live = rows => rows.filter(x => !x.voided);
@@ -423,29 +483,29 @@ const branchHead = () => (S.branches.length > 1 && !branch ? [t('branch')] : [])
 const supplierDialog = s => formDialog(t('supplier'), [{ k: 'name', label: t('name'), value: s?.name }, { k: 'phone', type: 'tel', label: t('phone'), value: s?.phone, optional: true, dir: 'ltr' }, activeField(s)], async v => { await api('suppliers', { id: s?.id, ...v }); await saved(); });
 function purchaseDialog(b) {
   if (!on(S.suppliers).length) return toast(t('need_supplier'));
-  const lines = h('div'), sum = h('b'), paid = field({ k: 'paid', type: 'money', label: t('paid_now'), value: 0 });
+  const lines = h('div'), sum = h('b'), paid = field({ k: 'paid', type: 'money', label: t('paid_now'), value: 0 }), from = sourceField(b);
   const read = () => [...lines.children].map(r => ({ ingredient_id: Number(r.querySelector('select').value), qty: Number(r.querySelector('[name=q]').value), cost: minor(r.querySelector('[name=c]').value || 0) }));
   const total = () => sum.replaceChildren(t('total'), ' ', money(read().reduce((a, x) => a + x.cost, 0)));
   const add = () => { const r = h('div', { class: 'cells four', style: null }, field({ k: 'i', type: 'select', label: t('ingredient'), options: ingredientOptions() }), field({ k: 'q', type: 'number', label: t('qty') }), field({ k: 'c', type: 'money', label: t('cost') }), btn('×', () => { r.remove(); total(); }, 'danger', { 'aria-label': t('remove') })); lines.append(r); };
   add(); total(); lines.addEventListener('input', total);
   const fields = [{ k: 'supplier_id', type: 'select', num: true, label: t('supplier'), options: on(S.suppliers).map(s => [s.id, s.name]) }, { k: 'day', type: 'date', label: t('day'), value: S.today, max: S.today }, { k: 'invoice_no', label: t('invoice_no'), optional: true }];
-  dialog(`${t('add_purchase')} · ${nm(find(S.branches, b))}`, [h('div', { class: 'two' }, fields.map(field)), lines, h('div', { class: 'row' }, btn(t('add_ingredient'), add), sum), paid], { wide: true, action: t('save'), submit: async f => { await api('purchases', { branch_id: b, ...values(f, fields), items: read(), paid: minor(f.elements.paid.value) }); await saved(false); } });
+  dialog(`${t('add_purchase')} · ${nm(find(S.branches, b))}`, [h('div', { class: 'two' }, fields.map(field)), lines, h('div', { class: 'row' }, btn(t('add_ingredient'), add), sum), h('div', { class: 'two' }, paid, field(from))], { wide: true, action: t('save'), submit: async f => { await api('purchases', { branch_id: b, ...withSource(values(f, [...fields, from])), items: read(), paid: minor(f.elements.paid.value) }); await saved(false); } });
 }
 async function purchasesView(tools) {
   periodPicker(tools);
   const rows = await api('purchases?' + query()), owner = S.user.role === 'owner', due = owner ? new Map((await api('suppliers')).map(x => [x.id, x])) : null;
   return [card(t('purchases'), btn(t('add_purchase'), needBranch(purchaseDialog), 'primary'), rows.length > 0 && totals([[t('total'), money(live(rows).reduce((a, p) => a + p.total, 0))], [t('owed'), money(live(rows).reduce((a, p) => a + p.total - p.paid, 0))]]), table([t('day'), ...branchHead(), t('supplier'), t('invoice_no'), t('items'), { end: t('total') }, { end: t('owed') }, { end: t('action') }],
     rows.map(p => ({ off: p.voided, cells: [dayName(p.day), ...branchCell(p.branch_id), p.supplier, p.invoice_no, p.items.map(i => `${nm(i)} ${n(i.qty, 1)} ${t(i.unit)}`).join(lang === 'ar' ? '، ' : ', '), money(p.total), p.voided ? h('span', { class: 'tag off' }, t('cancelled')) : p.total > p.paid ? money(p.total - p.paid) : h('span', { class: 'tag good' }, t('paid')),
-      !p.voided && h('div', { class: 'row' }, p.total > p.paid && btn(t('pay_supplier'), () => formDialog(`${t('pay_supplier')} · ${p.supplier}`, [{ k: 'amount', type: 'money', label: t('amount'), value: (p.total - p.paid) / 100 }], async v => { await api('purchases/pay', { id: p.id, ...v }); await saved(false); }, { action: t('pay_supplier') }), 'small'), btn(t('cancel'), () => confirmDialog(t('cancel_purchase'), t('cancel_purchase_q'), t('cancel_purchase'), async () => { await api('purchases/void', { id: p.id }); await saved(false); }), 'small danger'))] })), t('no_purchases'))),
+      !p.voided && h('div', { class: 'row' }, p.total > p.paid && btn(t('pay_supplier'), () => formDialog(`${t('pay_supplier')} · ${p.supplier}`, [{ k: 'amount', type: 'money', label: t('amount'), value: (p.total - p.paid) / 100 }, sourceField(p.branch_id)], async v => { await api('purchases/pay', { id: p.id, ...withSource(v) }); await saved(false); }, { action: t('pay_supplier') }), 'small'), btn(t('cancel'), () => confirmDialog(t('cancel_purchase'), t('cancel_purchase_q'), t('cancel_purchase'), async () => { await api('purchases/void', { id: p.id }); await saved(false); }), 'small danger'))] })), t('no_purchases'))),
     card(t('suppliers'), btn(t('add'), () => supplierDialog()), owner && S.suppliers.length > 0 && totals([[t('balance'), money([...due.values()].reduce((a, x) => a + x.opening + x.owed, 0))]]), table([t('name'), t('phone'), ...(owner ? [{ end: t('balance') }] : []), t('status'), { end: t('action') }], S.suppliers.map(s => [s.name, h('bdi', null, s.phone), ...(owner ? [money(due.get(s.id).opening + due.get(s.id).owed)] : []), activeTag(s),
-      h('div', { class: 'row' }, owner && due.get(s.id).opening > 0 && btn(t('pay_old'), () => formDialog(`${t('pay_old')} · ${s.name}`, [{ k: 'amount', type: 'money', label: t('amount'), hint: [t('old_balance'), ' ', money(due.get(s.id).opening)] }], async v => { await api('suppliers/pay', { id: s.id, ...v }); await saved(false); }, { action: t('pay_supplier') }), 'small'), btn(t('edit'), () => supplierDialog(s), 'small'))]), t('need_supplier')))];
+      h('div', { class: 'row' }, owner && due.get(s.id).opening > 0 && btn(t('pay_old'), () => formDialog(`${t('pay_old')} · ${s.name}`, [{ k: 'amount', type: 'money', label: t('amount'), hint: [t('old_balance'), ' ', money(due.get(s.id).opening)] }, sourceField(null)], async v => { await api('suppliers/pay', { id: s.id, ...withSource(v) }); await saved(false); }, { action: t('pay_supplier') }), 'small'), btn(t('edit'), () => supplierDialog(s), 'small'))]), t('need_supplier')))];
 }
 
 // ---- expenses ----
 async function expensesView(tools) {
   periodPicker(tools);
   const rows = await api('expenses?' + query());
-  const add = b => formDialog(`${t('add_expense')} · ${nm(find(S.branches, b))}`, [{ k: 'category', type: 'select', label: t('category'), options: ['rent', 'salaries', 'utilities', 'marketing', 'maintenance', 'other'].map(x => [x, t('x_' + x)]) }, { k: 'amount', type: 'money', label: t('amount') }, { k: 'day', type: 'date', label: t('day'), value: S.today, max: S.today }, { k: 'note', label: t('note'), optional: true }, { k: 'from_drawer', type: 'check', label: t('from_drawer'), value: 0 }], async v => { await api('expenses', { branch_id: b, ...v }); await saved(false); });
+  const add = b => formDialog(`${t('add_expense')} · ${nm(find(S.branches, b))}`, [{ k: 'category', type: 'select', label: t('category'), options: ['rent', 'salaries', 'utilities', 'marketing', 'maintenance', 'other'].map(x => [x, t('x_' + x)]) }, { k: 'amount', type: 'money', label: t('amount') }, { k: 'day', type: 'date', label: t('day'), value: S.today, max: S.today }, { k: 'note', label: t('note'), optional: true }, sourceField(b)], async v => { await api('expenses', { branch_id: b, ...withSource(v) }); await saved(false); });
   return card(t('expenses'), btn(t('add_expense'), needBranch(add), 'primary'), rows.length > 0 && totals([[t('total'), money(live(rows).reduce((a, e) => a + e.amount, 0))]]), table([t('day'), ...branchHead(), t('category'), t('note'), t('by'), { end: t('amount') }, { end: t('action') }],
     rows.map(e => ({ off: e.voided, cells: [dayName(e.day), ...branchCell(e.branch_id), t('x_' + e.category), e.note, e.user, money(e.amount), e.voided ? h('span', { class: 'tag off' }, t('cancelled')) : btn(t('cancel'), () => confirmDialog(t('cancel_expense'), t('cancel_expense_q'), t('cancel_expense'), async () => { await api('expenses/void', { id: e.id }); await saved(false); }), 'small danger')] })), t('no_expenses')));
 }
@@ -474,7 +534,7 @@ function csv(r) {
   const url = URL.createObjectURL(new Blob(['\ufeff' + rows.map(x => x.map(cell).join(',')).join('\r\n')], { type: 'text/csv' }));
   h('a', { href: url, download: `tlab-${dates().join('-to-')}.csv` }).click(); setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
-const statement = r => [[t('sales'), r.sales], [t('sales_tax'), -r.tax], [t('net_sales'), r.net, 1], [t('cogs'), -r.cogs], ...(r.prep ? [[t('prep_cost'), -r.prep]] : []), [t('gross_profit'), r.gross_profit, 1], [t('app_fees'), -r.app_fees], [t('losses'), -r.losses], ...(r.cash_diff ? [[t('cash_diff'), r.cash_diff]] : []), ...r.expenses.map(e => [t('x_' + e.category), -e.total]), [t('net_profit'), r.profit, 1]].map(([a, b, c]) => [a, b || 0, c]);
+const statement = r => [[t('sales'), r.sales], [t('sales_tax'), -r.tax], [t('net_sales'), r.net, 1], [t('cogs'), -r.cogs], ...(r.prep ? [[t('prep_cost'), -r.prep]] : []), [t('gross_profit'), r.gross_profit, 1], [t('app_fees'), -r.app_fees], [t('losses'), -r.losses], ...(r.cash_diff ? [[t('cash_diff'), r.cash_diff]] : []), ...(r.bank_fees ? [[t('bank_fees'), -r.bank_fees]] : []), ...r.expenses.map(e => [t('x_' + e.category), -e.total]), [t('net_profit'), r.profit, 1]].map(([a, b, c]) => [a, b || 0, c]);
 function importedCard(rows) {
   const { day_from: a, day_to: b } = rows[0], sum = k => rows.reduce((x, r) => x + r[k], 0), cells = (name, r) => [name, money(r.sales), money(r.cash), money(r.card), money(r.credit), money(r.discount), n(r.orders), money(r.orders ? Math.round(r.sales / r.orders) : 0)];
   const all = Object.fromEntries(['sales', 'cash', 'card', 'credit', 'discount', 'orders'].map(k => [k, sum(k)]));
