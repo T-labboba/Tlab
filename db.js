@@ -20,7 +20,7 @@ CREATE TABLE IF NOT EXISTS history_totals(branch_id INTEGER PRIMARY KEY REFERENC
   sales INTEGER NOT NULL, cash INTEGER NOT NULL, card INTEGER NOT NULL, credit INTEGER NOT NULL, discount INTEGER NOT NULL, orders INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS supplier_payments(id INTEGER PRIMARY KEY, supplier_id INTEGER NOT NULL REFERENCES suppliers(id), amount INTEGER NOT NULL, day TEXT NOT NULL, user_id INTEGER NOT NULL REFERENCES users(id));
 CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS branches(id INTEGER PRIMARY KEY, name_en TEXT NOT NULL, name_ar TEXT NOT NULL, active INTEGER NOT NULL DEFAULT 1);
+CREATE TABLE IF NOT EXISTS branches(id INTEGER PRIMARY KEY, name_en TEXT NOT NULL, name_ar TEXT NOT NULL, active INTEGER NOT NULL DEFAULT 1, warehouse INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, username TEXT NOT NULL UNIQUE COLLATE NOCASE, name TEXT NOT NULL,
   pass TEXT NOT NULL, role TEXT NOT NULL CHECK(role IN ('owner','manager','cashier')),
   branch_id INTEGER REFERENCES branches(id), active INTEGER NOT NULL DEFAULT 1,
@@ -78,6 +78,9 @@ CREATE INDEX IF NOT EXISTS returns_order ON returns(order_id);
 CREATE TABLE IF NOT EXISTS return_items(return_id INTEGER NOT NULL REFERENCES returns(id), product_id INTEGER NOT NULL REFERENCES products(id), name_en TEXT NOT NULL, name_ar TEXT NOT NULL, size_en TEXT NOT NULL, size_ar TEXT NOT NULL, qty INTEGER NOT NULL, total INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS purchase_returns(id INTEGER PRIMARY KEY, purchase_id INTEGER NOT NULL REFERENCES purchases(id), day TEXT NOT NULL, amount INTEGER NOT NULL, note TEXT NOT NULL, user_id INTEGER NOT NULL REFERENCES users(id));
 CREATE TABLE IF NOT EXISTS purchase_return_items(return_id INTEGER NOT NULL REFERENCES purchase_returns(id), ingredient_id INTEGER NOT NULL REFERENCES ingredients(id), qty REAL NOT NULL, cost INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS stock_requests(id INTEGER PRIMARY KEY, from_id INTEGER NOT NULL REFERENCES branches(id), to_id INTEGER NOT NULL REFERENCES branches(id), status TEXT NOT NULL CHECK(status IN ('new','sent','received','closed')),
+  need_day TEXT NOT NULL DEFAULT '', note TEXT NOT NULL DEFAULT '', day TEXT NOT NULL, user_id INTEGER NOT NULL REFERENCES users(id), sent_by INTEGER REFERENCES users(id), received_by INTEGER REFERENCES users(id), received_note TEXT NOT NULL DEFAULT '');
+CREATE TABLE IF NOT EXISTS stock_request_items(request_id INTEGER NOT NULL REFERENCES stock_requests(id), ingredient_id INTEGER NOT NULL REFERENCES ingredients(id), qty REAL NOT NULL, sent REAL NOT NULL DEFAULT 0, received REAL NOT NULL DEFAULT 0, value REAL NOT NULL DEFAULT 0, PRIMARY KEY(request_id, ingredient_id));
 CREATE TRIGGER IF NOT EXISTS branch_safe AFTER INSERT ON branches BEGIN INSERT INTO accounts(name,kind,branch_id) VALUES('','safe',NEW.id); END;
 INSERT INTO accounts(name,kind,branch_id) SELECT '','safe',id FROM branches WHERE id NOT IN (SELECT branch_id FROM accounts WHERE branch_id IS NOT NULL);
 `;
@@ -121,6 +124,7 @@ export function openDb(file) {
   for (const table of ['expenses', 'payments', 'supplier_payments'])
     if (!db.prepare(`PRAGMA table_info(${table})`).all().some(c => c.name === 'at')) db.exec(`ALTER TABLE ${table} ADD COLUMN at TEXT NOT NULL DEFAULT ''`);
   if (!db.prepare('PRAGMA table_info(purchases)').all().some(c => c.name === 'order_id')) db.exec('ALTER TABLE purchases ADD COLUMN order_id INTEGER REFERENCES purchase_orders(id)');
+  if (!db.prepare('PRAGMA table_info(branches)').all().some(c => c.name === 'warehouse')) db.exec('ALTER TABLE branches ADD COLUMN warehouse INTEGER NOT NULL DEFAULT 0');
   // What a kitchen batch adds to the stock. A batch named like an ingredient it does not use (Milk base) makes that ingredient.
   if (!db.prepare('PRAGMA table_info(sizes)').all().some(c => c.name === 'makes_id')) db.exec(`ALTER TABLE sizes ADD COLUMN makes_id INTEGER REFERENCES ingredients(id); ALTER TABLE sizes ADD COLUMN makes_qty REAL;
     UPDATE sizes SET makes_id=(SELECT i.id FROM ingredients i JOIN products p ON p.id=sizes.product_id WHERE p.options='prep' AND lower(i.name_en)=lower(p.name_en) AND i.id NOT IN (SELECT ingredient_id FROM recipes WHERE size_id=sizes.id) LIMIT 1)`);

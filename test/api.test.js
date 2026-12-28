@@ -580,6 +580,57 @@ test('coupons: the server works out the discount and keeps the conditions', asyn
   assert.equal((await buy('bogo', { items: line(1) })).error, 'coupon_no_items');
 });
 
+test('branch requests: ask, send what there is, count what arrived, and keep the value', async t => {
+  const s = await shop(); t.after(s.stop);
+  const ok = async p => { const r = await p; assert.equal(r.error, undefined, r.error); return r; };
+  const wh = (await ok(s.owner('branches', { name_en: 'Store', name_ar: 'مخزن', warehouse: true }))).id, keeper = s.client(), day = `from=${s.day}&to=${s.day}`;
+  await ok(s.owner('users', { name: 'k', username: 'keeper', password: 'password1', role: 'manager', branch_id: wh })); await ok(keeper('login', { username: 'keeper', password: 'password1' }));
+  assert.equal((await s.owner('shift/open', { branch_id: wh, opening: 0 })).error, 'warehouse_no_sales');
+  assert.equal((await s.owner('branches', { id: 1, name_en: 'A', name_ar: 'أ', warehouse: true })).error, 'shift_open');
+  await ok(keeper('purchases', { branch_id: wh, day: s.day, supplier_id: s.supplier_id, items: [{ ingredient_id: 1, qty: 1000, cost: 10000 }, { ingredient_id: 2, qty: 100, cost: 500 }], paid: 0 }));
+  const worth = async () => (await s.owner('money?' + day)).stock, qty = async (id, b) => (await stockOf(s, id, b)).qty, total = await worth();
+  const items = [{ ingredient_id: 1, qty: 500 }, { ingredient_id: 2, qty: 300 }, { ingredient_id: 1, qty: 100 }];
+  assert.equal((await s.cashier('requests')).status, 403);
+  assert.equal((await s.manager('requests', { to_id: 2, from_id: wh, items })).status, 403);
+  assert.equal((await s.manager('requests', { to_id: 1, from_id: 1, items })).error, 'same_branch');
+  const before = [await qty(1, 1), await qty(2, 1)], { id } = await ok(s.manager('requests', { to_id: 1, from_id: wh, items, note: 'x' }));
+  const asBranch = (await ok(s.manager('requests'))).rows[0], asStore = (await ok(keeper('requests'))).rows[0];
+  assert.deepEqual([asBranch.items.map(i => i.qty), asBranch.items[0].here, asStore.items[0].here], [[600, 300], undefined, 1000]); // the branch does not see the store's stock
+  const send = (who, a, b) => who('requests/send', { id, items: [{ ingredient_id: 1, qty: a }, { ingredient_id: 2, qty: b }] }), receive = (who, a, b, extra) => who('requests/receive', { id, items: [{ ingredient_id: 1, qty: a }, { ingredient_id: 2, qty: b }], ...extra });
+  assert.equal((await send(s.manager, 1, 1)).status, 403);
+  assert.equal((await send(keeper, 600, 300)).error, 'not_enough_stock');
+  assert.equal(await qty(1, wh), 1000); // nothing left halfway
+  assert.equal((await send(keeper, 0, 0)).error, 'invalid_list');
+  assert.equal((await receive(s.manager, 1, 1)).error, 'request_moved');
+  await ok(send(keeper, 600, 100));
+  assert.deepEqual([await qty(1, wh), await qty(2, wh), await qty(1, 1), await worth()], [400, 0, before[0], total]); // on the way, still the shop's
+  for (const r of [await send(keeper, 1, 1), await s.manager('requests', { id, from_id: wh, items }), await s.manager('requests/close', { id })]) assert.equal(r.error, 'request_moved');
+  assert.equal((await receive(keeper, 600, 100)).status, 403);
+  assert.equal((await receive(s.manager, 601, 100)).status, 400);
+  assert.equal((await receive(s.manager, 500, 100)).error, 'invalid_choice');
+  assert.equal((await receive(s.manager, 500, 100, { missing: 'lost' })).error, 'invalid_text'); // a shortage needs a reason
+  await ok(receive(s.manager, 500, 100, { missing: 'back', note: 'one box' }));
+  assert.deepEqual([await qty(1, wh), await qty(1, 1), await qty(2, 1), await worth()], [500, before[0] + 500, before[1] + 100, total]);
+  assert.equal((await receive(s.manager, 500, 100)).error, 'request_moved');
+
+  const again = (await ok(s.owner('requests', { to_id: 2, from_id: wh, items: [{ ingredient_id: 1, qty: 200 }] }))).id, line = q => [{ ingredient_id: 1, qty: q }];
+  assert.deepEqual((await s.manager('requests?' + day)).rows.map(r => r.id), [id]); // branch 1 sees only its own
+  await ok(keeper('requests/send', { id: again, items: line(200) }));
+  const lost = (await report(s)).losses;
+  await ok(s.owner('requests/receive', { id: again, items: line(150), missing: 'lost', note: 'spilt' }));
+  assert.deepEqual([await qty(1, wh), await worth(), (await report(s)).losses], [300, total - 500, lost + 500]);
+
+  // What is asked for no longer counts as short.
+  const i = await ok(s.owner('ingredients', { name_en: 'New', name_ar: 'New', unit: 'g', low_level: 200, active: true })), p = s.boot.products[0];
+  await ok(s.owner('products', { ...p, active: true, sizes: p.sizes.map(z => ({ ...z, recipe: [{ ingredient_id: i.id, qty: 30 }] })) }));
+  const need = async () => (await s.manager('shortages?made=1')).rows.find(x => x.ingredient_id === i.id)?.need;
+  assert.equal(await need(), 200);
+  const last = (await ok(s.manager('requests', { to_id: 1, from_id: wh, items: [{ ingredient_id: i.id, qty: 200 }] }))).id;
+  assert.equal(await need(), undefined);
+  await ok(keeper('requests/close', { id: last }));
+  assert.equal(await need(), 200);
+});
+
 test('no label is written twice', () => {
   const src = readFileSync(new URL('../public/i18n.js', import.meta.url), 'utf8'), at = src.indexOf('const E');
   for (const part of [src.slice(0, at), src.slice(at)]) {

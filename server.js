@@ -149,6 +149,12 @@ export function createApp({ file = ':memory:', secure = false, setupCode = rando
     return x;
   }
 
+  // Only the sending side sees what it has on hand.
+  const requestDetail = (c, r) => ({
+    ...r, items: all('SELECT x.*, i.name_en, i.name_ar, i.unit FROM stock_request_items x JOIN ingredients i ON i.id=x.ingredient_id WHERE request_id=?', r.id)
+      .map(i => ({ ...i, ...(r.status === 'new' && (c.user.role === 'owner' || c.user.branch_id === r.from_id) && { here: stockOf(r.from_id, i.ingredient_id).qty }) }))
+  });
+
   // An order is received once everything on it has arrived, so cancelling a purchase opens it again.
   function orderState(o) {
     const items = all(`SELECT oi.*, i.name_en, i.name_ar, i.unit, COALESCE((SELECT avg_cost FROM stock WHERE branch_id=? AND ingredient_id=i.id),0) AS price,
@@ -245,6 +251,7 @@ export function createApp({ file = ':memory:', secure = false, setupCode = rando
       return {
         user: c.user, today: today(), settings: settings(),
         branches: all('SELECT * FROM branches').filter(b => c.user.role === 'owner' || b.id === c.user.branch_id),
+        places: all('SELECT id,name_en,name_ar,active,warehouse FROM branches'), // stock can be asked of any of them
         categories: all('SELECT * FROM categories'),
         products: all('SELECT * FROM products').map(p => ({ ...p, sizes: (sizes.get(p.id) || []).map(({ std_cost, ...s }) => ({ ...s, ...(staff && { std_cost }), recipe: recipes.get(s.id) || [] })) })),
         toppings: all('SELECT * FROM toppings').map(({ std_cost, ...x }) => (staff ? { ...x, std_cost } : x)),
@@ -411,6 +418,7 @@ export function createApp({ file = ':memory:', secure = false, setupCode = rando
     'POST /api/shift/open': [ALL, (c, b) => {
       const branch = activeBranch(c, b.branch_id);
       if (openShift(branch)) fail('shift_open', 409);
+      if (get('SELECT warehouse FROM branches WHERE id=?', branch).warehouse) fail('warehouse_no_sales');
       return { id: insert('INSERT INTO shifts(branch_id,day,opened_at,opened_by,carried,opening) VALUES(?,?,?,?,?,?)', branch, today(), new Date().toISOString(), c.user.id, lastLeft(branch), int(b.opening)) };
     }],
     'POST /api/shift/cash': [ALL, (c, b) => {
@@ -498,6 +506,67 @@ export function createApp({ file = ':memory:', secure = false, setupCode = rando
       return { ok: true };
     }],
 
+    // ---- stock requests: a branch asks, the other side sends, and the branch counts what arrived ----
+    // Goods leave the sender when sent and enter the other side when received, at the sender's cost.
+    'GET /api/requests': [MANAGE, c => {
+      const f = branchFilter(c), side = f.args.length ? '(r.from_id=? OR r.to_id=?)' : '1=1', at = [...f.args, ...f.args];
+      const open = "r.status IN ('new','sent')", dated = c.query.get('from') ? range(c) : null;
+      return all(`SELECT r.*, u.name AS user, s.name AS sender, v.name AS receiver FROM stock_requests r JOIN users u ON u.id=r.user_id LEFT JOIN users s ON s.id=r.sent_by LEFT JOIN users v ON v.id=r.received_by
+        WHERE ${side} AND (${open}${dated ? ' OR r.day BETWEEN ? AND ?' : ''}) ORDER BY r.id DESC`, ...at, ...(dated || [])).map(r => requestDetail(c, r));
+    }],
+    'POST /api/requests': [MANAGE, (c, b) => {
+      const old = b.id != null ? exists('stock_requests', b.id) : null, to = old ? branchFor(c, old.to_id) : activeBranch(c, b.to_id), from = exists('branches', b.from_id);
+      if (old && old.status !== 'new') fail('request_moved', 409);
+      if (!from.active) fail('branch_inactive');
+      if (from.id === to) fail('same_branch');
+      const items = list(b.items).map(i => [exists('ingredients', i.ingredient_id).id, real(i.qty, 0.001)]), row = { from_id: from.id, need_day: b.need_day ? date(b.need_day) : '', note: text(b.note, 200, false) };
+      const { id } = save('stock_requests', old?.id, old ? row : { ...row, to_id: to, status: 'new', day: today(), user_id: c.user.id });
+      run('DELETE FROM stock_request_items WHERE request_id=?', id);
+      for (const i of items) run('INSERT INTO stock_request_items(request_id,ingredient_id,qty) VALUES(?,?,?) ON CONFLICT DO UPDATE SET qty=qty+excluded.qty', id, ...i);
+      return { id };
+    }],
+    'POST /api/requests/send': [MANAGE, (c, b) => {
+      const r = exists('stock_requests', b.id), asked = new Map(list(b.items).map(x => [x.ingredient_id, x.qty]));
+      branchFor(c, r.from_id);
+      if (r.status !== 'new') fail('request_moved', 409);
+      let any = false;
+      for (const i of all('SELECT * FROM stock_request_items WHERE request_id=?', r.id)) {
+        const qty = real(asked.get(i.ingredient_id) ?? 0);
+        if (!qty) continue;
+        if (stockOf(r.from_id, i.ingredient_id).qty < qty) fail('not_enough_stock');
+        any = true;
+        run('UPDATE stock_request_items SET sent=?, value=? WHERE request_id=? AND ingredient_id=?', qty, -move(c, r.from_id, i.ingredient_id, 'transfer', -qty, { ref: r.id, note: `#${r.id}` }), r.id, i.ingredient_id);
+      }
+      if (!any) fail('invalid_list');
+      run("UPDATE stock_requests SET status='sent', sent_by=? WHERE id=?", c.user.id, r.id);
+      return { ok: true };
+    }],
+    'POST /api/requests/receive': [MANAGE, (c, b) => {
+      const r = exists('stock_requests', b.id), got = new Map(list(b.items).map(x => [x.ingredient_id, x.qty])), note = `#${r.id}`;
+      branchFor(c, r.to_id);
+      if (r.status !== 'sent') fail('request_moved', 409);
+      const items = all('SELECT * FROM stock_request_items WHERE request_id=? AND sent>0', r.id).map(i => { const qty = real(got.get(i.ingredient_id) ?? fail('invalid_number'), 0, i.sent); return { ...i, qty, worth: i.value * qty / i.sent }; });
+      const short = items.some(i => i.qty < i.sent), lost = short && oneOf(b.missing, ['back', 'lost']) === 'lost';
+      for (const i of items) {
+        if (i.qty) move(c, r.to_id, i.ingredient_id, 'transfer', i.qty, { value: i.worth, ref: r.id, note });
+        run('UPDATE stock_request_items SET received=? WHERE request_id=? AND ingredient_id=?', i.qty, r.id, i.ingredient_id);
+        const less = i.sent - i.qty, value = i.value - i.worth;
+        if (less < 0.0005) continue;
+        // What did not arrive is back with the sender, or is the sender's waste.
+        move(c, r.from_id, i.ingredient_id, 'transfer', less, { value, ref: r.id, note });
+        if (lost) move(c, r.from_id, i.ingredient_id, 'waste', -less, { value: -value, ref: r.id, note });
+      }
+      run("UPDATE stock_requests SET status='received', received_by=?, received_note=? WHERE id=?", c.user.id, text(b.note, 200, short), r.id);
+      return { ok: true };
+    }],
+    'POST /api/requests/close': [MANAGE, (c, b) => {
+      const r = exists('stock_requests', b.id);
+      if (c.user.role !== 'owner' && ![r.from_id, r.to_id].includes(c.user.branch_id)) fail('forbidden', 403);
+      if (r.status !== 'new') fail('request_moved', 409);
+      run("UPDATE stock_requests SET status='closed' WHERE id=?", r.id);
+      return { ok: true };
+    }],
+
     // ---- menu (owner) ----
     'POST /api/categories': [OWNER, (c, b) => save('categories', b.id, { ...names(b), active: flag(b.active) })],
     'POST /api/ingredients': [OWNER, (c, b) => {
@@ -531,7 +600,7 @@ export function createApp({ file = ':memory:', secure = false, setupCode = rando
         accounts, awaiting: awaiting(),
         drawers: all('SELECT id FROM branches').reduce((sum, b) => { const s = openShift(b.id); return sum + (s ? shiftTotals(s).expected : lastLeft(b.id) ?? 0); }, 0),
         customers: all('SELECT * FROM customers').reduce((a, x) => a + owes(x), 0),
-        stock: Math.round(get('SELECT COALESCE(SUM(qty*avg_cost),0) AS v FROM stock WHERE qty>0').v),
+        stock: Math.round(get('SELECT COALESCE(SUM(qty*avg_cost),0) AS v FROM stock WHERE qty>0').v + get("SELECT COALESCE(SUM(value),0) AS v FROM stock_request_items JOIN stock_requests ON id=request_id WHERE status='sent'").v),
         payable: get(`SELECT (SELECT COALESCE(SUM(opening),0) FROM suppliers)-(SELECT COALESCE(SUM(amount),0) FROM supplier_payments)
           +(SELECT COALESCE(SUM(p.total-(SELECT COALESCE(SUM(amount),0) FROM payments WHERE purchase_id=p.id)),0) FROM purchases p WHERE voided=0) AS v`).v
       };
@@ -595,8 +664,11 @@ export function createApp({ file = ':memory:', secure = false, setupCode = rando
     'GET /api/shortages': [MANAGE, c => {
       const branch = branchFor(c, c.query.get('branch') ? Number(c.query.get('branch')) : null), coming = new Map();
       for (const o of all("SELECT * FROM purchase_orders WHERE branch_id=? AND status<>'closed'", branch).map(orderState)) for (const i of o.items) coming.set(i.ingredient_id, (coming.get(i.ingredient_id) || 0) + i.left);
+      for (const i of all("SELECT ingredient_id, IIF(status='new',qty,sent) AS v FROM stock_request_items JOIN stock_requests ON id=request_id WHERE to_id=? AND status IN ('new','sent')", branch)) coming.set(i.ingredient_id, (coming.get(i.ingredient_id) || 0) + i.v);
+      // Another branch can send what the kitchen makes; a supplier cannot.
+      const bought = c.query.get('made') ? '' : 'AND i.id NOT IN (SELECT makes_id FROM sizes WHERE active=1 AND makes_id IS NOT NULL)';
       return all(`SELECT i.*, COALESCE(s.qty,0) AS qty, (SELECT COALESCE(-SUM(qty),0) FROM stock_moves WHERE branch_id=? AND ingredient_id=i.id AND kind IN ('sale','return','prep') AND day>=?) AS used
-        FROM ingredients i LEFT JOIN stock s ON s.ingredient_id=i.id AND s.branch_id=? WHERE i.active=1 AND i.id NOT IN (SELECT makes_id FROM sizes WHERE active=1 AND makes_id IS NOT NULL)
+        FROM ingredients i LEFT JOIN stock s ON s.ingredient_id=i.id AND s.branch_id=? WHERE i.active=1 ${bought}
         AND (i.id IN (SELECT ingredient_id FROM recipes) OR i.id IN (SELECT ingredient_id FROM toppings WHERE ingredient_id IS NOT NULL)) ORDER BY i.id`, branch, new Date(Date.parse(today()) - 6 * 864e5).toISOString().slice(0, 10), branch)
         .map(i => ({ ingredient_id: i.id, on_hand: i.qty, low: i.qty <= i.low_level && !coming.get(i.id), need: Math.max(0, Math.ceil(i.used + i.low_level - Math.max(0, i.qty) - (coming.get(i.id) || 0))) }))
         .filter(i => i.need > 0 || i.low);
@@ -717,7 +789,11 @@ export function createApp({ file = ':memory:', secure = false, setupCode = rando
     }],
 
     // ---- administration (owner) ----
-    'POST /api/branches': [OWNER, (c, b) => save('branches', b.id, { ...names(b), active: flag(b.active) })],
+    'POST /api/branches': [OWNER, (c, b) => {
+      const warehouse = b.warehouse === true ? 1 : 0;
+      if (warehouse && b.id != null && openShift(b.id)) fail('shift_open', 409);
+      return save('branches', b.id, { ...names(b), active: flag(b.active), ...(b.warehouse !== undefined && { warehouse }) });
+    }],
     'GET /api/users': [OWNER, () => all('SELECT id,username,name,role,branch_id,active FROM users')],
     'POST /api/users': [OWNER, (c, b) => {
       const role = oneOf(b.role, ALL), active = flag(b.active);

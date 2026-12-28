@@ -42,7 +42,7 @@ const locale = () => (lang === 'ar' ? 'ar-EG-u-nu-latn' : 'en-GB');
 const n = (v, d = 0) => v.toLocaleString(locale(), { maximumFractionDigits: d });
 const amount = v => (v / 100).toLocaleString(locale(), { minimumFractionDigits: v % 100 ? 2 : 0, maximumFractionDigits: 2 });
 const money = v => h('bdi', { class: 'num' }, `${amount(v)} ${S.settings.currency}`);
-const measure = (v, unit) => h('bdi', { class: 'num' }, `${n(v, 1)} ${t(unit)}`);
+const measure = (v, unit) => h('bdi', { class: 'num' }, `${v < 0 ? '\u200e' : ''}${n(v, 1)} ${t(unit)}`);
 const minor = v => Math.round(Number(v) * 100);
 const clock = iso => new Date(iso).toLocaleTimeString(locale(), { timeZone: S.settings.timezone, hour: '2-digit', minute: '2-digit' });
 const dayName = d => new Date(d + 'T00:00Z').toLocaleDateString(locale(), { timeZone: 'UTC', day: 'numeric', month: 'short' });
@@ -112,7 +112,8 @@ const sheetField = required => fileField(t('sheet_file'), t('sheet_hint'), '.xls
 async function saved(refresh = true) { if (refresh) await load(); render(); toast(t('saved')); }
 const confirmDialog = (title, msg, action, submit) => dialog(title, h('p', null, msg), { action, submit, cancel: t('keep') });
 const oneBranch = () => branch || (S.branches.length === 1 ? S.branches[0].id : null);
-const branchTiles = title => card(title, null, h('div', { class: 'grid' }, on(S.branches).map(b => btn(nm(b), () => { branch = b.id; keep(); render(); }, 'drink'))));
+const sells = b => !find(S.branches, b)?.warehouse;
+const branchTiles = (title, list = on(S.branches)) => card(title, null, h('div', { class: 'grid' }, list.map(b => btn(nm(b), () => { branch = b.id; keep(); render(); }, 'drink'))));
 const needBranch = f => () => (oneBranch() ? f(oneBranch()) : toast(t('choose_branch')));
 
 // ---- sign in and first run ----
@@ -158,9 +159,9 @@ function importedDialog(r, more, failed) {
 }
 
 // ---- frame ----
-const VIEWS = { home: [homeView, 'manager'], shift: [shiftView, 'cashier'], pos: [posView, 'cashier'], prep: [prepView, 'cashier'], orders: [ordersView, 'cashier'], stock: [stockView, 'manager'], purchases: [purchasesView, 'manager'], expenses: [expensesView, 'manager'], money: [moneyView, 'manager'], customers: [customersView, 'manager'], returns: [returnsView, 'manager'], reports: [reportsView, 'manager'], menu: [menuView, 'owner'], settings: [settingsView, 'owner'] };
+const VIEWS = { home: [homeView, 'manager'], shift: [shiftView, 'cashier'], pos: [posView, 'cashier'], prep: [prepView, 'cashier'], orders: [ordersView, 'cashier'], stock: [stockView, 'manager'], requests: [requestsView, 'manager'], purchases: [purchasesView, 'manager'], expenses: [expensesView, 'manager'], money: [moneyView, 'manager'], customers: [customersView, 'manager'], returns: [returnsView, 'manager'], reports: [reportsView, 'manager'], menu: [menuView, 'owner'], settings: [settingsView, 'owner'] };
 const RANK = { cashier: 0, manager: 1, owner: 2 };
-const allowed = v => VIEWS[v] && RANK[S.user.role] >= RANK[VIEWS[v][1]];
+const allowed = v => VIEWS[v] && RANK[S.user.role] >= RANK[VIEWS[v][1]] && (v !== 'requests' || S.places.length > 1);
 let view, renderId = 0;
 async function render() {
   if (!S) return;
@@ -190,8 +191,9 @@ function passwordDialog() {
 // ---- home: today's numbers and one tile per task ----
 async function homeView() {
   const r = await api(`report?from=${S.today}&to=${S.today}${branch ? '&branch=' + branch : ''}`), sales = r.sales + r.past.sales, orders = r.orders + r.past.orders;
+  const wait = allowed('requests') ? (await api('requests' + (branch ? '?branch=' + branch : ''))).filter(myTurn).length : 0;
   const stat = (l, v) => h('div', { class: 'card' }, h('span', null, l), h('b', null, v));
-  return [h('div', { class: 'stats' }, stat(t('sales_today'), money(sales)), stat(t('invoices'), n(orders)), stat(t('avg_order'), money(orders ? Math.round(sales / orders) : 0)), stat(t('discounts'), money(r.discounts))),
+  return [wait > 0 && h('p', { class: 'note gap' }, h('a', { href: '#requests' }, `${t('requests_waiting')}: ${n(wait)}`)), h('div', { class: 'stats' }, stat(t('sales_today'), money(sales)), stat(t('invoices'), n(orders)), stat(t('avg_order'), money(orders ? Math.round(sales / orders) : 0)), stat(t('discounts'), money(r.discounts))),
     r.past.orders > 0 && h('p', { class: 'hint gap' }, t('includes_imported'), ' ', money(r.past.sales)),
     h('div', { class: 'tiles' }, Object.keys(VIEWS).filter(k => k !== 'home' && allowed(k)).map(k => h('a', { href: '#' + k, class: 'tile' }, h('b', null, t(k)), h('span', null, t('d_' + k)))))];
 }
@@ -207,7 +209,8 @@ let category = null;
 const cartTotal = () => cart.reduce((a, l) => a + l.unit * l.qty, 0);
 const touch = () => { orderKey = null; }; // an edited order is a new order
 async function posView() {
-  if (!oneBranch()) return branchTiles(t('choose_branch_sell'));
+  if (S.branches.length === 1 && !sells(oneBranch())) return h('p', { class: 'empty' }, t('warehouse_note'));
+  if (!oneBranch() || !sells(oneBranch())) return branchTiles(t('choose_branch_sell'), on(S.branches).filter(x => !x.warehouse));
   const { open, last_left } = await api('shift?branch=' + oneBranch());
   if (!open) return closedCard(last_left);
   const sold = on(S.products).filter(p => p.options !== 'prep' && p.sizes.length && find(S.categories, p.category_id).active);
@@ -338,7 +341,8 @@ function closeDialog(s) {
 }
 async function shiftView(tools) {
   const b = oneBranch(), staff = S.user.role !== 'cashier', out = [];
-  if (b) {
+  if (b && !sells(b)) out.push(card(nm(find(S.branches, b)), null, h('p', { class: 'hint' }, t('warehouse_note'))));
+  else if (b) {
     const { open: s, last_left } = await api('shift?branch=' + b);
     const move = kind => () => formDialog(t(kind === 'in' ? 'cash_in' : 'cash_out'), [{ k: 'amount', type: 'money', label: t('amount') }, { k: 'note', label: t('reason'), hint: kind === 'out' ? t('cash_out_hint') : null }, { k: 'safe', type: 'check', label: t(kind === 'in' ? 'from_safe' : 'to_safe'), value: 0 }], async v => { await api('shift/cash', { branch_id: b, kind, ...v }); await saved(false); });
     out.push(!s ? closedCard(last_left) : card(`${t('day_open')} · ${dayName(s.day)}`, [btn(t('cash_in'), move('in')), btn(t('cash_out'), move('out')), btn(t('close_day'), () => closeDialog(s), 'primary')],
@@ -349,7 +353,7 @@ async function shiftView(tools) {
   if (!staff) return out;
   periodPicker(tools);
   const rows = await api('shifts?' + query()), open = rows.filter(s => !s.closed_at), closed = rows.filter(s => s.closed_at), sum = f => closed.reduce((a, s) => a + f(s), 0);
-  if (!b) out.push(card(t('branches'), null, table([t('branch'), t('status'), t('opened_by'), { end: t('invoices') }, { end: t('sales') }, { end: t('expected_cash') }, { end: t('action') }], on(S.branches).map(x => { const s = open.find(o => o.branch_id === x.id); return [nm(x), h('span', { class: 'tag ' + (s ? 'good' : 'off') }, t(s ? 'open_now' : 'closed_now')), s ? [h('bdi', null, s.opened_name), ' · ', dayName(s.day), ' ', h('bdi', null, clock(s.opened_at))] : '', s ? n(s.orders) : '', s ? money(s.sales) : '', s ? money(s.expected) : '', btn(t(s ? 'view' : 'open_day'), () => { branch = x.id; keep(); render(); }, 'small')]; }), '')));
+  if (!b) out.push(card(t('branches'), null, table([t('branch'), t('status'), t('opened_by'), { end: t('invoices') }, { end: t('sales') }, { end: t('expected_cash') }, { end: t('action') }], on(S.branches).filter(x => !x.warehouse).map(x => { const s = open.find(o => o.branch_id === x.id); return [nm(x), h('span', { class: 'tag ' + (s ? 'good' : 'off') }, t(s ? 'open_now' : 'closed_now')), s ? [h('bdi', null, s.opened_name), ' · ', dayName(s.day), ' ', h('bdi', null, clock(s.opened_at))] : '', s ? n(s.orders) : '', s ? money(s.sales) : '', s ? money(s.expected) : '', btn(t(s ? 'view' : 'open_day'), () => { branch = x.id; keep(); render(); }, 'small')]; }), '')));
   const recount = s => formDialog(`${t('recount')} #${s.id}`, [{ k: 'counted', type: 'money', label: t('counted_cash'), value: s.counted / 100 }, { k: 'note', label: t('reason') }], async v => { await api('shift/recount', { id: s.id, ...v }); await saved(false); });
   out.push(card(t('shifts'), null, closed.length > 0 && totals([[t('sales'), money(sum(s => s.sales - s.refunds))], [t('handed'), money(sum(s => s.counted - s.left_in))], [t('difference'), signed(sum(s => s.counted - s.expected))]]),
     table(['#', ...branchHead(), t('day'), t('from'), t('to'), t('cashier'), { end: t('sales') }, { end: t('p_cash') }, { end: t('p_card') }, t('difference'), { end: t('handed') }, { end: t('action') }], closed.map(s => [n(s.id), ...branchCell(s.branch_id), dayName(s.day), h('bdi', null, clock(s.opened_at)), h('bdi', null, clock(s.closed_at)), s.closed_name, money(s.sales - s.refunds), money((s.paid.cash || 0) - s.cash_refunds), money(s.paid.card || 0), [signed(s.counted - s.expected), s.carried !== null && s.carried !== s.opening && h('small', { class: 'sub bad' }, t('opening_changed'), ' ', money(s.carried), ' ← ', money(s.opening))], money(s.counted - s.left_in), h('div', { class: 'row' }, btn(t('view'), () => shiftReceipt(s), 'small'), btn(t('recount'), () => recount(s), 'small'))]), t('no_shifts'))));
@@ -483,6 +487,49 @@ async function stockView(tools) {
     card(t('recent_changes'), null, table([t('day'), t('type'), t('ingredient'), { end: t('qty') }, t('by'), t('note')], moves.map(m => [dayName(m.day), t('k_' + m.kind), nm(m), h('bdi', { class: 'num' }, `${m.qty > 0 ? '+' : ''}${n(m.qty, 1)} ${t(m.unit)}`), m.user, m.note]), t('no_changes')))];
 }
 
+// ---- stock requests between branches ----
+const place = id => nm(find(S.places, id));
+const mine = id => S.user.role === 'owner' || S.user.branch_id === id;
+const myTurn = r => (r.status === 'new' && mine(r.from_id)) || (r.status === 'sent' && mine(r.to_id));
+function requestDialog(r) {
+  const lines = h('div'), owner = S.user.role === 'owner', to0 = r?.to_id || oneBranch(), places = on(S.places);
+  const others = [...places].sort((a, b) => b.warehouse - a.warehouse), first = r?.from_id || others.find(x => x.id !== to0)?.id;
+  const add = (x = {}) => { const e = h('div', { class: 'cells' }, field({ k: 'i', type: 'select', label: t('ingredient'), options: ingredientOptions(x.ingredient_id), value: x.ingredient_id }), field({ k: 'q', type: 'number', label: x.on_hand == null ? t('qty') : h('span', null, t('qty'), ' · ', t('here'), ' ', measure(x.on_hand, find(S.ingredients, x.ingredient_id).unit)), value: x.need || x.qty || '' }), btn('×', () => e.remove(), 'danger', { 'aria-label': t('remove') })); lines.append(e); };
+  r ? r.items.forEach(add) : add();
+  const opts = l => l.map(x => [x.id, nm(x) + (x.warehouse ? ` · ${t('warehouse')}` : '')]);
+  const fields = [{ k: 'from_id', type: 'select', num: true, label: t('ask_from'), options: opts(others.filter(x => owner || x.id !== to0)), value: first }, ...(owner && !r ? [{ k: 'to_id', type: 'select', num: true, label: t('for_branch'), options: opts(places), value: to0 || places.find(x => x.id !== first)?.id }] : []), { k: 'need_day', type: 'date', label: t('need_day'), value: r?.need_day, optional: true }, { k: 'note', label: t('note'), value: r?.note, optional: true }];
+  const fill = async () => {
+    const got = await api(`shortages?made=1&branch=${d.querySelector('[name=to_id]')?.value || to0}`); if (!got.length) return toast(t('no_shortages'));
+    for (const e of [...lines.children]) if (!e.querySelector('[name=q]').value) e.remove();
+    const have = new Set([...lines.querySelectorAll('select')].map(x => Number(x.value))); got.filter(x => !have.has(x.ingredient_id)).forEach(add);
+  };
+  const d = dialog(`${r ? `${t('stock_request')} #${r.id}` : t('new_stock_request')}${to0 ? ` · ${place(to0)}` : ''}`, [h('div', { class: 'two' }, fields.map(field)), h('p', { class: 'hint' }, t('shortage_hint')), h('div', null, btn(t('add_shortages'), fill)), lines, h('div', null, btn(t('add_ingredient'), () => add()))],
+    { wide: true, action: t('send_request'), submit: async f => { await api('requests', { id: r?.id, to_id: to0, ...values(f, fields), items: [...lines.children].map(e => ({ ingredient_id: Number(e.querySelector('select').value), qty: Number(e.querySelector('[name=q]').value) })) }); await saved(false); } });
+}
+const countRows = (items, start, max, hint) => h('div', null, items.map(i => h('div', { class: 'row pick' }, h('b', null, h('bdi', null, nm(i))), h('label', { class: 'row' }, h('input', { type: 'number', name: 'r' + i.ingredient_id, min: 0, max: max(i), step: 'any', value: start(i), required: true, inputmode: 'decimal', 'aria-label': nm(i) }), h('span', { class: 'hint' }, hint(i))))));
+const readRows = (f, items) => items.map(i => ({ ingredient_id: i.ingredient_id, qty: Number(f.querySelector(`[name=r${i.ingredient_id}]`).value) }));
+const sendDialog = r => dialog(`${t('send_goods')} #${r.id} · ${place(r.to_id)}`, [h('p', { class: 'hint' }, t('send_goods_hint')), countRows(r.items, i => Math.max(0, Math.min(i.qty, i.here)), i => Math.max(0, i.here), i => [t('asked'), ' ', measure(i.qty, i.unit), ' · ', h('span', { class: i.here < i.qty ? 'bad' : null }, t('here'), ' ', measure(i.here, i.unit))])],
+  { wide: true, action: t('send_goods'), submit: async f => { await api('requests/send', { id: r.id, items: readRows(f, r.items) }); await saved(false); } });
+function arriveDialog(r) {
+  const items = r.items.filter(i => i.sent > 0), short = h('div', { class: 'two' }, field({ k: 'missing', type: 'select', label: t('missing'), options: [['back', t('missing_back')], ['lost', t('missing_lost')]] }), field({ k: 'note', label: t('reason'), optional: true }));
+  dialog(`${t('receive')} #${r.id} · ${place(r.from_id)}`, [h('p', { class: 'hint' }, t('arrive_hint')), countRows(items, i => i.sent, i => i.sent, i => [t('sent'), ' ', measure(i.sent, i.unit)]), short], {
+    wide: true, action: t('receive'), after: d => { const show = () => { short.hidden = !readRows(d, items).some((x, k) => x.qty < items[k].sent); short.querySelector('[name=note]').required = !short.hidden; }; d.addEventListener('input', show); show(); },
+    submit: async f => { await api('requests/receive', { id: r.id, items: readRows(f, items), missing: f.elements.missing.value, note: short.hidden ? '' : f.elements.note.value }); await saved(false); }
+  });
+}
+const requestPaper = r => dialog(`${t('stock_request')} #${r.id}`, h('div', { class: 'receipt' }, h('h2', null, S.settings.shop_name), h('p', { class: 'c' }, `${t(r.status === 'new' ? 'stock_request' : 'delivery_note')} #${r.id}`), h('p', { class: 'c' }, h('bdi', null, r.day)), h('p', null, `${t('from')}: `, h('bdi', null, place(r.from_id))), h('p', null, `${t('to')}: `, h('bdi', null, place(r.to_id))), h('p', null, `${t('asked_by')}: `, h('bdi', null, r.user)), r.sender && h('p', null, `${t('sent_by')}: `, h('bdi', null, r.sender)), r.receiver && h('p', null, `${t('received_by')}: `, h('bdi', null, r.receiver)), h('hr'),
+  r.items.filter(i => r.status === 'new' || r.status === 'closed' || i.sent > 0).map(i => h('div', { class: 'r' }, h('span', null, nm(i)), measure(r.status === 'received' ? i.received : i.sent || i.qty, i.unit))), (r.note || r.received_note) && [h('hr'), r.note && h('p', null, r.note), r.received_note && h('p', null, r.received_note)]), { cancel: t('close'), extra: btn(t('print'), () => print()) });
+async function requestsView(tools) {
+  periodPicker(tools);
+  const rows = await api('requests?' + query()), done = rows.filter(r => r.status !== 'closed'), sum = f => done.reduce((a, r) => a + r.items.reduce((x, i) => x + f(i), 0), 0), pick = new Map();
+  for (const r of rows.filter(x => x.status === 'new')) for (const i of r.items) if (i.here !== undefined) { const k = `${r.from_id}|${i.ingredient_id}`, x = pick.get(k) || { ...i, from_id: r.from_id, qty: 0, n: 0 }; x.qty += i.qty; x.n++; pick.set(k, x); }
+  const amounts = (r, i) => (r.status === 'received' ? (i.received < i.qty ? `${n(i.received, 1)}/${n(i.qty, 1)}` : n(i.received, 1)) : r.status === 'sent' ? (i.sent < i.qty ? `${n(i.sent, 1)}/${n(i.qty, 1)}` : n(i.sent, 1)) : n(i.qty, 1));
+  return [card(t('requests'), btn(t('new_stock_request'), () => requestDialog(), 'primary'), rows.length > 0 && totals([...['new', 'sent', 'received'].map(k => [t('r_' + k), n(rows.filter(r => r.status === k).length)]), [t('sent_value'), money(Math.round(sum(i => i.value)))]]),
+      table(['#', t('day'), t('from'), t('to'), t('items'), t('need_day'), t('status'), { end: t('cost') }, { end: t('action') }], rows.map(r => ({ off: r.status === 'closed', cells: [n(r.id), dayName(r.day), place(r.from_id), place(r.to_id), [itemList(r.items.slice(0, 4), i => amounts(r, i)), r.items.length > 4 && ` +${n(r.items.length - 4)}`, (r.received_note || r.note) && h('small', { class: 'sub' }, [r.note, r.received_note].filter(Boolean).join(' · '))], r.need_day ? dayName(r.need_day) : '', h('span', { class: 'tag ' + { new: 'warn', sent: 'warn', received: 'good', closed: 'off' }[r.status] }, t('r_' + r.status)), r.status === 'sent' || r.status === 'received' ? money(Math.round(r.items.reduce((a, i) => a + i.value, 0))) : '',
+        h('div', { class: 'row' }, r.status === 'new' && mine(r.from_id) && btn(t('send_goods'), () => sendDialog(r), 'small primary'), r.status === 'sent' && mine(r.to_id) && btn(t('receive'), () => arriveDialog(r), 'small primary'), r.status === 'new' && mine(r.to_id) && btn(t('edit'), () => requestDialog(r), 'small'), btn(t('view'), () => requestPaper(r), 'small'), r.status === 'new' && btn(t('cancel'), () => confirmDialog(t('cancel_request'), t('cancel_request_q'), t('cancel_request'), async () => { await api('requests/close', { id: r.id }); await saved(false); }), 'small danger'))] })), t('no_requests'))),
+    pick.size > 0 && card(t('to_prepare'), null, table([...(S.user.role === 'owner' ? [t('from')] : []), t('ingredient'), { end: t('requests_n') }, { end: t('asked') }, { end: t('here') }, t('status')], [...pick.values()].map(x => [...(S.user.role === 'owner' ? [place(x.from_id)] : []), nm(x), n(x.n), measure(x.qty, x.unit), measure(x.here, x.unit), h('span', { class: 'tag ' + (x.here < x.qty ? 'bad' : 'good') }, x.here < x.qty ? [t('short_of'), ' ', measure(x.qty - Math.max(0, x.here), x.unit)] : t('enough'))]), ''))];
+}
+
 // ---- period picker shared by purchases, expenses and reports ----
 let period = 'today';
 const PERIODS = {
@@ -600,7 +647,7 @@ function purchaseDialog(b, order) {
 async function purchasesView(tools) {
   periodPicker(tools);
   const [rows, orders] = await Promise.all([api('purchases?' + query()), api('purchase-orders' + (branch ? '?branch=' + branch : ''))]), owner = S.user.role === 'owner', due = owner ? new Map((await api('suppliers')).map(x => [x.id, x])) : null;
-  return [card(t('purchase_orders'), btn(t(owner ? 'new_order' : 'new_request'), needBranch(orderDialog)), table(['#', t('day'), ...branchHead(), t('supplier'), t('items'), t('need_day'), t('status'), { end: t('estimate') }, { end: t('action') }], orders.map(orderRow), t('no_orders_yet'))),
+  return [card(t('purchase_orders'), btn(t(owner ? 'new_po' : 'new_request'), needBranch(orderDialog)), table(['#', t('day'), ...branchHead(), t('supplier'), t('items'), t('need_day'), t('status'), { end: t('estimate') }, { end: t('action') }], orders.map(orderRow), t('no_orders_yet'))),
     card(t('purchases'), btn(t('add_purchase'), needBranch(purchaseDialog), 'primary'), rows.length > 0 && totals([[t('total'), money(live(rows).reduce((a, p) => a + p.total, 0))], [t('owed'), money(live(rows).reduce((a, p) => a + p.total - p.paid, 0))]]), table([t('day'), ...branchHead(), t('supplier'), t('invoice_no'), t('items'), { end: t('total') }, { end: t('owed') }, { end: t('action') }],
     rows.map(p => ({ off: p.voided, cells: [dayName(p.day), ...branchCell(p.branch_id), p.supplier, p.invoice_no, itemList(p.items, i => n(i.qty, 1)), money(p.total), p.voided ? h('span', { class: 'tag off' }, t('cancelled')) : p.total > p.paid ? money(p.total - p.paid) : h('span', { class: 'tag good' }, t('paid')),
       !p.voided && h('div', { class: 'row' }, p.total > p.paid && btn(t('pay_supplier'), () => formDialog(`${t('pay_supplier')} · ${p.supplier}`, [{ k: 'amount', type: 'money', label: t('amount'), value: (p.total - p.paid) / 100 }, sourceField(p.branch_id)], async v => { await api('purchases/pay', { id: p.id, ...withSource(v) }); await saved(false); }, { action: t('pay_supplier') }), 'small'), btn(t('send_back'), () => sendBackDialog(p), 'small'), btn(t('cancel'), () => confirmDialog(t('cancel_purchase'), t('cancel_purchase_q'), t('cancel_purchase'), async () => { await api('purchases/void', { id: p.id }); await saved(false); }), 'small danger'))] })), t('no_purchases'))),
@@ -707,10 +754,10 @@ async function settingsView() {
   const users = await api('users'), s = S.settings;
   const shop = [{ k: 'shop_name', label: t('shop_name'), value: s.shop_name }, { k: 'currency', label: t('currency'), value: s.currency, dir: 'ltr' }, { k: 'timezone', label: t('timezone'), value: s.timezone, dir: 'ltr' }, { k: 'tax_rate', type: 'number', label: t('tax_rate'), value: s.tax_rate, max: 100 }, { k: 'day_start_hour', type: 'number', step: 1, max: 12, label: t('day_start_hour'), hint: t('day_start_hint'), value: s.day_start_hour }, { k: 'receipt_note', label: t('receipt_note'), value: s.receipt_note, optional: true }, { k: 'delivery_fees', label: t('delivery_fees'), hint: t('delivery_fees_hint'), value: s.delivery_fees, optional: true, dir: 'ltr' }];
   const app = x => formDialog(t('app'), [{ k: 'name', label: t('name'), value: x?.name }, { k: 'percent', type: 'number', max: 100, label: t('app_percent'), value: x?.percent ?? 0 }, { k: 'fixed', type: 'money', label: t('app_fixed'), value: (x?.fixed ?? 0) / 100 }, activeField(x)], async v => { await api('apps', { id: x?.id, ...v }); await saved(); });
-  const br = catalogDialog('branches', t('branch'), x => [...nameFields(x), activeField(x)]);
+  const br = catalogDialog('branches', t('branch'), x => [...nameFields(x), { k: 'warehouse', type: 'check', label: t('is_warehouse'), value: x?.warehouse ?? 0 }, activeField(x)]);
   const staff = u => formDialog(t('staff'), [{ k: 'name', label: t('name'), value: u?.name }, { k: 'username', label: t('username'), value: u?.username, dir: 'ltr' }, { k: 'role', type: 'select', label: t('role'), options: ['cashier', 'manager', 'owner'].map(r => [r, t(r)]), value: u?.role }, { k: 'branch_id', type: 'select', num: true, label: t('branch'), options: S.branches.map(b => [b.id, nm(b)]), value: u?.branch_id }, { k: 'password', type: 'password', label: t(u ? 'new_password_optional' : 'password'), hint: t('password_hint'), optional: !!u, auto: 'new-password' }, activeField(u)], async v => { await api('users', { id: u?.id, ...v }); await saved(); }, { after: d => { const role = d.querySelector('[name=role]'), show = () => { d.querySelector('[name=branch_id]').closest('label').hidden = role.value === 'owner'; }; role.addEventListener('change', show); show(); } });
   return [card(t('shop'), btn(t('edit'), () => formDialog(t('shop'), shop, async v => { await api('settings', v); await saved(); })), h('table', null, h('tbody', null, shop.map(f => h('tr', null, h('td', null, f.label), h('td', null, h('bdi', null, f.value || '—'))))))),
-    card(t('branches'), btn(t('add'), () => br()), table([t('name'), t('status'), { end: t('action') }], S.branches.map(b => [nm(b), activeTag(b), btn(t('edit'), () => br(b), 'small')]), '')),
+    card(t('branches'), btn(t('add'), () => br()), table([t('name'), t('status'), { end: t('action') }], S.branches.map(b => [[nm(b), b.warehouse ? h('small', { class: 'sub' }, t('warehouse')) : null], activeTag(b), btn(t('edit'), () => br(b), 'small')]), '')),
     card(t('sheet_title'), btn(t('choose_file'), () => { const f = sheetField(true); dialog(t('sheet_title'), [f, h('p', { class: 'hint' }, t('sheet_again'))], { action: t('load_file'), submit: async () => { const r = await api('import-sheet', { sheet: await base64(f.input.files[0]) }); await saved(); dialog(t('saved'), sheetSummary(r), { cancel: t('close') }); } }); }), h('p', { class: 'hint' }, t('sheet_hint'))),
     card(t('apps'), btn(t('add'), () => app()), table([t('name'), { end: t('app_percent') }, { end: t('app_fixed') }, t('status'), { end: t('action') }], S.apps.map(x => [x.name, n(x.percent, 2) + '%', money(x.fixed), activeTag(x), btn(t('edit'), () => app(x), 'small')]), t('no_apps'))),
     card(t('staff'), btn(t('add'), () => staff()), table([t('name'), t('username'), t('role'), t('branch'), t('status'), { end: t('action') }], users.map(u => [u.name, h('bdi', null, u.username), t(u.role), u.branch_id ? nm(find(S.branches, u.branch_id)) : t('all_branches'), activeTag(u), btn(t('edit'), () => staff(u), 'small')]), ''))];
