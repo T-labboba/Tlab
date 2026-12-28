@@ -18,7 +18,13 @@ Open http://127.0.0.1:3000. The window shows the usernames and password. Demo da
 npm start
 ```
 
-Open http://127.0.0.1:3000 and enter the setup code shown in the window to create the owner account. The example menu's prices and recipes are placeholders: replace them under Menu.
+Open http://127.0.0.1:3000 and enter the setup code shown in the window to create the owner account. You can start with:
+
+- **A copy of Easacc**: the `.html` copy file. Branches, menu, prices, costs, stock, supplier balances, delivery apps and past daily sales are read from it.
+- **An example menu**: its prices and recipes are placeholders.
+- **An empty shop.**
+
+Never add a real copy file to this repository.
 
 | Setting | Meaning |
 |---|---|
@@ -44,7 +50,11 @@ For branches to connect over the internet, run it on one server behind an HTTPS 
 - Prices include tax. The tax rate starts at 0%; set yours under Settings.
 - A sale takes its recipe and toppings from stock. Stock may go below zero so a sale is never blocked; the item is then marked for counting.
 - Ingredient cost is a weighted average of purchases, per branch.
-- Net profit = sales after tax − ingredients used − waste and count differences − expenses. Buying stock is not itself an expense, so do not also enter it under Expenses.
+- Net profit = sales after tax − ingredients used − delivery app commission − waste and count differences − expenses. Buying stock is not itself an expense, so do not also enter it under Expenses.
+- An item without a recipe uses its fixed cost and takes nothing from stock. Sales with neither are listed in the report, because profit then looks too high.
+- Sales brought from Easacc count in sales, invoices, days and branches. They came without costs, so they are not in profit.
+- Stock with a negative average price in Easacc is brought in at zero cost, and is listed for review.
+- App commission is worked out on the invoice total without the delivery fee.
 - A refund removes the sale from the day it was sold. If the drinks were already made, their ingredients stay as a cost.
 - The sugar and ice choices are saved with the order but do not change the recipe quantities.
 

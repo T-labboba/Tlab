@@ -4,7 +4,19 @@ import { DatabaseSync } from 'node:sqlite';
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 
+const ORDERS = `id INTEGER PRIMARY KEY, client_id TEXT NOT NULL UNIQUE, branch_id INTEGER NOT NULL REFERENCES branches(id), number INTEGER NOT NULL,
+  user_id INTEGER NOT NULL REFERENCES users(id), day TEXT NOT NULL, at TEXT NOT NULL, subtotal INTEGER NOT NULL, discount INTEGER NOT NULL,
+  tax INTEGER NOT NULL, total INTEGER NOT NULL, cogs INTEGER NOT NULL, payment TEXT NOT NULL CHECK(payment IN ('cash','card','wallet','app')),
+  status TEXT NOT NULL DEFAULT 'paid' CHECK(status IN ('paid','refunded')), refund_note TEXT, refunded_by INTEGER REFERENCES users(id), refunded_at TEXT,
+  type TEXT NOT NULL DEFAULT 'dine_in' CHECK(type IN ('dine_in','takeaway','delivery')), app_id INTEGER REFERENCES apps(id),
+  app_fee INTEGER NOT NULL DEFAULT 0, delivery_fee INTEGER NOT NULL DEFAULT 0, uncosted INTEGER NOT NULL DEFAULT 0,
+  UNIQUE(branch_id, day, number)`;
 const SCHEMA = `
+CREATE TABLE IF NOT EXISTS apps(id INTEGER PRIMARY KEY, name TEXT NOT NULL, percent REAL NOT NULL DEFAULT 0, fixed INTEGER NOT NULL DEFAULT 0, active INTEGER NOT NULL DEFAULT 1);
+CREATE TABLE IF NOT EXISTS history(branch_id INTEGER NOT NULL REFERENCES branches(id), day TEXT NOT NULL, sales INTEGER NOT NULL, orders INTEGER NOT NULL, PRIMARY KEY(branch_id, day));
+CREATE TABLE IF NOT EXISTS history_totals(branch_id INTEGER PRIMARY KEY REFERENCES branches(id), day_from TEXT NOT NULL, day_to TEXT NOT NULL,
+  sales INTEGER NOT NULL, cash INTEGER NOT NULL, card INTEGER NOT NULL, credit INTEGER NOT NULL, discount INTEGER NOT NULL, orders INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS supplier_payments(id INTEGER PRIMARY KEY, supplier_id INTEGER NOT NULL REFERENCES suppliers(id), amount INTEGER NOT NULL, day TEXT NOT NULL, user_id INTEGER NOT NULL REFERENCES users(id));
 CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS branches(id INTEGER PRIMARY KEY, name_en TEXT NOT NULL, name_ar TEXT NOT NULL, active INTEGER NOT NULL DEFAULT 1);
 CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, username TEXT NOT NULL UNIQUE COLLATE NOCASE, name TEXT NOT NULL,
@@ -16,29 +28,25 @@ CREATE TABLE IF NOT EXISTS categories(id INTEGER PRIMARY KEY, name_en TEXT NOT N
 CREATE TABLE IF NOT EXISTS ingredients(id INTEGER PRIMARY KEY, name_en TEXT NOT NULL, name_ar TEXT NOT NULL,
   unit TEXT NOT NULL CHECK(unit IN ('g','ml','pc')), low_level REAL NOT NULL DEFAULT 0, active INTEGER NOT NULL DEFAULT 1);
 CREATE TABLE IF NOT EXISTS products(id INTEGER PRIMARY KEY, category_id INTEGER NOT NULL REFERENCES categories(id),
-  name_en TEXT NOT NULL, name_ar TEXT NOT NULL, active INTEGER NOT NULL DEFAULT 1);
+  name_en TEXT NOT NULL, name_ar TEXT NOT NULL, active INTEGER NOT NULL DEFAULT 1, options TEXT NOT NULL DEFAULT 'full');
 CREATE TABLE IF NOT EXISTS sizes(id INTEGER PRIMARY KEY, product_id INTEGER NOT NULL REFERENCES products(id),
-  name_en TEXT NOT NULL, name_ar TEXT NOT NULL, price INTEGER NOT NULL, active INTEGER NOT NULL DEFAULT 1);
+  name_en TEXT NOT NULL, name_ar TEXT NOT NULL, price INTEGER NOT NULL, active INTEGER NOT NULL DEFAULT 1, std_cost INTEGER);
 CREATE TABLE IF NOT EXISTS recipes(size_id INTEGER NOT NULL REFERENCES sizes(id), ingredient_id INTEGER NOT NULL REFERENCES ingredients(id),
   qty REAL NOT NULL, PRIMARY KEY(size_id, ingredient_id));
 CREATE TABLE IF NOT EXISTS toppings(id INTEGER PRIMARY KEY, name_en TEXT NOT NULL, name_ar TEXT NOT NULL, price INTEGER NOT NULL,
-  ingredient_id INTEGER REFERENCES ingredients(id), qty REAL NOT NULL DEFAULT 0, active INTEGER NOT NULL DEFAULT 1);
+  ingredient_id INTEGER REFERENCES ingredients(id), qty REAL NOT NULL DEFAULT 0, active INTEGER NOT NULL DEFAULT 1, std_cost INTEGER);
 CREATE TABLE IF NOT EXISTS stock(branch_id INTEGER NOT NULL REFERENCES branches(id), ingredient_id INTEGER NOT NULL REFERENCES ingredients(id),
   qty REAL NOT NULL DEFAULT 0, avg_cost REAL NOT NULL DEFAULT 0, PRIMARY KEY(branch_id, ingredient_id));
 CREATE TABLE IF NOT EXISTS stock_moves(id INTEGER PRIMARY KEY, branch_id INTEGER NOT NULL REFERENCES branches(id), ingredient_id INTEGER NOT NULL REFERENCES ingredients(id),
   kind TEXT NOT NULL, qty REAL NOT NULL, value REAL NOT NULL, ref INTEGER, note TEXT, user_id INTEGER NOT NULL REFERENCES users(id), day TEXT NOT NULL, at TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS moves_day ON stock_moves(branch_id, day);
-CREATE TABLE IF NOT EXISTS orders(id INTEGER PRIMARY KEY, client_id TEXT NOT NULL UNIQUE, branch_id INTEGER NOT NULL REFERENCES branches(id), number INTEGER NOT NULL,
-  user_id INTEGER NOT NULL REFERENCES users(id), day TEXT NOT NULL, at TEXT NOT NULL, subtotal INTEGER NOT NULL, discount INTEGER NOT NULL,
-  tax INTEGER NOT NULL, total INTEGER NOT NULL, cogs INTEGER NOT NULL, payment TEXT NOT NULL CHECK(payment IN ('cash','card','wallet')),
-  status TEXT NOT NULL DEFAULT 'paid' CHECK(status IN ('paid','refunded')), refund_note TEXT, refunded_by INTEGER REFERENCES users(id), refunded_at TEXT,
-  UNIQUE(branch_id, day, number));
+CREATE TABLE IF NOT EXISTS orders(${ORDERS});
 CREATE INDEX IF NOT EXISTS orders_day ON orders(day);
 CREATE TABLE IF NOT EXISTS order_items(id INTEGER PRIMARY KEY, order_id INTEGER NOT NULL REFERENCES orders(id), product_id INTEGER NOT NULL REFERENCES products(id),
   size_id INTEGER NOT NULL REFERENCES sizes(id), name_en TEXT NOT NULL, name_ar TEXT NOT NULL, size_en TEXT NOT NULL, size_ar TEXT NOT NULL,
   sugar INTEGER NOT NULL, ice TEXT NOT NULL, toppings TEXT NOT NULL, qty INTEGER NOT NULL, unit_price INTEGER NOT NULL, total INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS items_order ON order_items(order_id);
-CREATE TABLE IF NOT EXISTS suppliers(id INTEGER PRIMARY KEY, name TEXT NOT NULL, phone TEXT NOT NULL DEFAULT '', active INTEGER NOT NULL DEFAULT 1);
+CREATE TABLE IF NOT EXISTS suppliers(id INTEGER PRIMARY KEY, name TEXT NOT NULL, phone TEXT NOT NULL DEFAULT '', active INTEGER NOT NULL DEFAULT 1, opening INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS purchases(id INTEGER PRIMARY KEY, branch_id INTEGER NOT NULL REFERENCES branches(id), supplier_id INTEGER NOT NULL REFERENCES suppliers(id),
   invoice_no TEXT NOT NULL DEFAULT '', day TEXT NOT NULL, total INTEGER NOT NULL, voided INTEGER NOT NULL DEFAULT 0, user_id INTEGER NOT NULL REFERENCES users(id));
 CREATE TABLE IF NOT EXISTS purchase_items(purchase_id INTEGER NOT NULL REFERENCES purchases(id), ingredient_id INTEGER NOT NULL REFERENCES ingredients(id), qty REAL NOT NULL, cost INTEGER NOT NULL);
@@ -47,13 +55,29 @@ CREATE TABLE IF NOT EXISTS expenses(id INTEGER PRIMARY KEY, branch_id INTEGER NO
   day TEXT NOT NULL, note TEXT NOT NULL DEFAULT '', voided INTEGER NOT NULL DEFAULT 0, user_id INTEGER NOT NULL REFERENCES users(id));
 `;
 
-export const DEFAULTS = { shop_name: 'T-Lab Boba', currency: 'EGP', timezone: 'Africa/Cairo', tax_rate: '0', day_start_hour: '0', receipt_note: '' };
+export const DEFAULTS = { shop_name: 'T-Lab Boba', currency: 'EGP', timezone: 'Africa/Cairo', tax_rate: '0', day_start_hour: '0', receipt_note: '', delivery_fees: '' };
+
+// Brings a database made by the first version up to date. Runs once, all or nothing.
+function upgrade(db) {
+  const old = db.prepare("SELECT sql FROM sqlite_master WHERE name='orders'").get();
+  if (!old || old.sql.includes("'app'")) return;
+  db.exec('PRAGMA foreign_keys=OFF; BEGIN');
+  try {
+    db.exec(`ALTER TABLE products ADD COLUMN options TEXT NOT NULL DEFAULT 'full'; ALTER TABLE sizes ADD COLUMN std_cost INTEGER;
+      ALTER TABLE toppings ADD COLUMN std_cost INTEGER; ALTER TABLE suppliers ADD COLUMN opening INTEGER NOT NULL DEFAULT 0;
+      CREATE TABLE orders_new(${ORDERS});`);
+    const cols = db.prepare('PRAGMA table_info(orders)').all().map(c => c.name).join();
+    db.exec(`INSERT INTO orders_new(${cols}) SELECT ${cols} FROM orders; DROP TABLE orders; ALTER TABLE orders_new RENAME TO orders; COMMIT`);
+  } catch (e) { db.exec('ROLLBACK'); throw e; }
+}
 
 export function openDb(file) {
   if (file !== ':memory:') mkdirSync(dirname(file), { recursive: true });
   const db = new DatabaseSync(file);
-  db.exec('PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;');
+  db.exec('PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;');
+  upgrade(db);
   db.exec(SCHEMA);
+  db.exec('PRAGMA foreign_keys=ON');
   const put = db.prepare('INSERT OR IGNORE INTO settings VALUES(?,?)');
   for (const [k, v] of Object.entries(DEFAULTS)) put.run(k, v);
   return db;

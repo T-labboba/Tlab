@@ -2,3 +2,7 @@ data/
 node_modules/
 *.log
 .env
+
+# Easacc copies hold real shop numbers
+*.html
+!public/index.html

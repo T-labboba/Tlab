@@ -1,6 +1,37 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { DatabaseSync } from 'node:sqlite';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { createApp } from '../server.js';
+import { openDb } from '../db.js';
+
+// Made-up numbers in the same layout as an Easacc copy.
+const COPY = `<title>2020</title><h2>مخزون North Mall: 2 صنف</h2><script>
+const BR=\`North Mall|300|200|60|40|10|3
+South (2 days)|50.50|50.50|0|0|0|1\`.split();
+const D=\`01-01 100:1 50.50:1
+12-31 200:2 -\`.split();
+['الإجمالي','Mall','South'].map(x)
+const M=\`#MILK
+Mango|A|10,20,30
+Cola|Can:50|900|!
+Mint|P|24
+offer|خصم:-20
+#Hot Drinks
+Tea<b>|سعر:100
+#Extras
+Delivery fees|a:50,b:40
+Extra Boba|سعر:40|5
+#PREPARATION
+pot|سعر:0\`.split();
+const W=\`1|Milk|Ml|1000|0.05|50|Dairy
+2|Syrup|Ml|-20|-3|60|x\`.split();
+p==='A'?'Small:60,Can:70,Large:80':p==='P'?'Small:5,Can:6,Large:7':p
+$('sp').innerHTML=tb(['المورد','الرصيد'],[['Sam',120.5],["Al's",10],['A، B',0]].map(r=>r));
+$('ap').innerHTML=tb(['التطبيق','القيمة'],[['Fast','20%'],['Fix','1 (ثابتة)']]);
+</script>`;
 
 async function shop() {
   const app = createApp({ setupCode: 'code' });
@@ -117,4 +148,62 @@ test('bad input changes nothing; passwords, sessions and throttling', async t =>
   const anon = s.client(); let last;
   for (let i = 0; i < 11; i++) last = await anon('login', { username: 'owner', password: 'wrong' });
   assert.equal(last.status, 429);
+});
+
+test('Easacc copy: numbers arrive whole, and sales use order type, app fee and fixed cost', async t => {
+  const app = createApp({ setupCode: 'code' });
+  await new Promise(r => app.server.listen(0, '127.0.0.1', r)); t.after(() => { app.server.closeAllConnections(); app.server.close(); });
+  let cookie = '';
+  const call = async (path, body) => {
+    const r = await fetch(`http://127.0.0.1:${app.server.address().port}/api/${path}`, body ? { method: 'POST', headers: { 'content-type': 'application/json', cookie }, body: JSON.stringify(body) } : { headers: { cookie } });
+    cookie = r.headers.get('set-cookie')?.split(';')[0] || cookie; return r.json();
+  };
+  const setup = copy => call('setup', { code: 'code', name: 'O', username: 'o', password: 'password1', copy });
+  assert.equal((await setup('<p>hello</p>')).error, 'import_unreadable');
+  assert.equal((await call('status')).setup, true);
+  const { imported } = await setup(COPY);
+  assert.deepEqual([imported.branches, imported.sales, imported.orders, imported.products, imported.toppings], [2, 35050, 4, 4, 1]);
+  assert.deepEqual(imported.review, ['MILK: Cola', 'Syrup']);
+  const past = await call('report?from=2019-12-31&to=2020-01-01');
+  assert.deepEqual([past.past.sales, past.sales, past.profit, past.payable], [35050, 0, 0, 13050]);
+  assert.deepEqual(past.days.map(d => d.total), [20000, 15050]);
+  assert.deepEqual(past.branches.map(b => b.total), [30000, 5050]);
+  const b = await call('bootstrap'), size = n => b.products.find(p => p.name_en === n).sizes[0], fast = b.apps[0].id;
+  assert.deepEqual([b.settings.delivery_fees, b.apps[0].percent, b.apps[1].fixed], ['40,50', 20, 100]);
+  const stock = (await call('stock?branch=1')).items;
+  assert.deepEqual(stock.map(i => [i.qty, i.avg_cost]), [[1000, 5], [-20, 0]]);
+  const sell = (n, over) => call('orders', { client_id: 'k' + Math.random(), branch_id: 1, payment: 'cash', items: [{ size_id: size(n).id, sugar: 100, ice: 'normal', qty: 1, toppings: [] }], ...over });
+  const o = await sell('Mango', { type: 'delivery', app_id: fast, payment: 'app' });
+  assert.deepEqual([o.total, o.cogs, o.app_fee, o.app], [6000, 1000, 1200, 'Fast']);
+  assert.equal((await sell('Cola', { type: 'delivery', delivery_fee: 4000 })).total, 9000);
+  assert.equal((await sell('Cola', { type: 'delivery', delivery_fee: 100 })).error, 'invalid_choice');
+  assert.equal((await sell('Cola', { payment: 'app' })).error, 'invalid_choice');
+  assert.equal((await sell('Cola', { app_id: fast })).error, 'invalid_choice');
+  const r = await call(`report?from=${b.today}&to=${b.today}`);
+  assert.deepEqual([r.sales, r.app_fees, r.uncosted, r.profit], [15000, 1200, 5000, 15000 - 1000 - 1200]);
+  assert.equal((await call('suppliers/pay', { id: 1, amount: 12051 })).error, 'invalid_number');
+  await call('suppliers/pay', { id: 1, amount: 2050 });
+  assert.equal((await call('suppliers'))[0].opening, 10000);
+});
+
+test('a database from the first version is upgraded without losing orders', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'tlab-')), file = join(dir, 'x.db');
+  try {
+    const old = new DatabaseSync(file);
+    old.exec(`CREATE TABLE branches(id INTEGER PRIMARY KEY, name_en TEXT, name_ar TEXT, active INTEGER); CREATE TABLE users(id INTEGER PRIMARY KEY, username TEXT, name TEXT, pass TEXT, role TEXT, branch_id INTEGER, active INTEGER);
+      CREATE TABLE products(id INTEGER PRIMARY KEY); CREATE TABLE sizes(id INTEGER PRIMARY KEY, product_id INTEGER, active INTEGER, price INTEGER); CREATE TABLE toppings(id INTEGER PRIMARY KEY); CREATE TABLE suppliers(id INTEGER PRIMARY KEY, name TEXT);
+      CREATE TABLE orders(id INTEGER PRIMARY KEY, client_id TEXT, branch_id INTEGER, number INTEGER, user_id INTEGER, day TEXT, at TEXT, subtotal INTEGER, discount INTEGER, tax INTEGER, total INTEGER, cogs INTEGER, payment TEXT CHECK(payment IN ('cash','card','wallet')), status TEXT, refund_note TEXT, refunded_by INTEGER, refunded_at TEXT);
+      CREATE TABLE order_items(id INTEGER PRIMARY KEY, order_id INTEGER REFERENCES orders(id), product_id INTEGER);
+      INSERT INTO branches VALUES(1,'A','A',1); INSERT INTO users VALUES(1,'o','O','x','owner',NULL,1);
+      INSERT INTO orders VALUES(7,'k',1,1,1,'2020-01-01','x',100,0,0,100,0,'cash','paid',NULL,NULL,NULL); INSERT INTO order_items VALUES(1,7,1);`);
+    old.close();
+    for (let i = 0; i < 2; i++) {
+      const db = openDb(file);
+      const { type, total } = db.prepare('SELECT * FROM orders WHERE id=7').get();
+      assert.deepEqual([type, total], ['dine_in', 100]);
+      assert.match(db.prepare("SELECT sql FROM sqlite_master WHERE name='order_items'").get().sql, /REFERENCES orders\(id\)/);
+      assert.equal(db.prepare('PRAGMA foreign_keys').get().foreign_keys, 1);
+      db.close();
+    }
+  } finally { rmSync(dir, { recursive: true }); }
 });
