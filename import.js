@@ -189,7 +189,9 @@ export function loadSheet(db, data, userId, today) {
     const cat = all('SELECT id FROM categories WHERE name_en=?', g.category)[0]?.id ?? add("INSERT INTO categories(name_en,name_ar) VALUES(?,'تحضير')", g.category);
     const product = all("SELECT id FROM products WHERE category_id=? AND name_en=? AND options='prep'", cat, g.item)[0]?.id ?? add("INSERT INTO products(category_id,name_en,name_ar,options) VALUES(?,?,?,'prep')", cat, g.item, g.item);
     const name = g.size || 'Regular';
-    write(all('SELECT id FROM sizes WHERE product_id=? AND name_en=?', product, name)[0]?.id ?? add('INSERT INTO sizes(product_id,name_en,name_ar,price) VALUES(?,?,?,0)', product, name, g.size || 'عادي'), g.use);
+    // A batch named like an ingredient it does not use makes that ingredient.
+    const own = ingredients.get(low(g.item)), makes = own && !g.use.has(own) ? own : null;
+    write(all('SELECT id FROM sizes WHERE product_id=? AND name_en=?', product, name)[0]?.id ?? add('INSERT INTO sizes(product_id,name_en,name_ar,price,makes_id) VALUES(?,?,?,0,?)', product, name, g.size || 'عادي', makes), g.use);
     count.preps++;
   }
 

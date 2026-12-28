@@ -64,6 +64,9 @@ CREATE TABLE IF NOT EXISTS money_moves(id INTEGER PRIMARY KEY, account_id INTEGE
   note TEXT NOT NULL, voided INTEGER NOT NULL DEFAULT 0, user_id INTEGER NOT NULL REFERENCES users(id), day TEXT NOT NULL, at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS settlements(id INTEGER PRIMARY KEY, account_id INTEGER NOT NULL REFERENCES accounts(id), method TEXT NOT NULL CHECK(method IN ('card','wallet','app')), app_id INTEGER REFERENCES apps(id),
   amount INTEGER NOT NULL, fee INTEGER NOT NULL, note TEXT NOT NULL, voided INTEGER NOT NULL DEFAULT 0, user_id INTEGER NOT NULL REFERENCES users(id), day TEXT NOT NULL, at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS purchase_orders(id INTEGER PRIMARY KEY, branch_id INTEGER NOT NULL REFERENCES branches(id), supplier_id INTEGER REFERENCES suppliers(id), status TEXT NOT NULL CHECK(status IN ('requested','ordered','closed')),
+  need_day TEXT NOT NULL DEFAULT '', note TEXT NOT NULL DEFAULT '', day TEXT NOT NULL, user_id INTEGER NOT NULL REFERENCES users(id));
+CREATE TABLE IF NOT EXISTS purchase_order_items(order_id INTEGER NOT NULL REFERENCES purchase_orders(id), ingredient_id INTEGER NOT NULL REFERENCES ingredients(id), qty REAL NOT NULL, PRIMARY KEY(order_id, ingredient_id));
 CREATE TRIGGER IF NOT EXISTS branch_safe AFTER INSERT ON branches BEGIN INSERT INTO accounts(name,kind,branch_id) VALUES('','safe',NEW.id); END;
 INSERT INTO accounts(name,kind,branch_id) SELECT '','safe',id FROM branches WHERE id NOT IN (SELECT branch_id FROM accounts WHERE branch_id IS NOT NULL);
 `;
@@ -104,6 +107,10 @@ export function openDb(file) {
     if (!db.prepare(`PRAGMA table_info(${table})`).all().some(c => c.name === column)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} INTEGER REFERENCES ${column === 'account_id' ? 'accounts' : 'shifts'}(id)`);
   for (const table of ['expenses', 'payments', 'supplier_payments'])
     if (!db.prepare(`PRAGMA table_info(${table})`).all().some(c => c.name === 'at')) db.exec(`ALTER TABLE ${table} ADD COLUMN at TEXT NOT NULL DEFAULT ''`);
+  if (!db.prepare('PRAGMA table_info(purchases)').all().some(c => c.name === 'order_id')) db.exec('ALTER TABLE purchases ADD COLUMN order_id INTEGER REFERENCES purchase_orders(id)');
+  // What a kitchen batch adds to the stock. A batch named like an ingredient it does not use (Milk base) makes that ingredient.
+  if (!db.prepare('PRAGMA table_info(sizes)').all().some(c => c.name === 'makes_id')) db.exec(`ALTER TABLE sizes ADD COLUMN makes_id INTEGER REFERENCES ingredients(id); ALTER TABLE sizes ADD COLUMN makes_qty REAL;
+    UPDATE sizes SET makes_id=(SELECT i.id FROM ingredients i JOIN products p ON p.id=sizes.product_id WHERE p.options='prep' AND lower(i.name_en)=lower(p.name_en) AND i.id NOT IN (SELECT ingredient_id FROM recipes WHERE size_id=sizes.id) LIMIT 1)`);
   db.exec(LEDGER);
   db.exec('CREATE INDEX IF NOT EXISTS orders_shift ON orders(shift_id)');
   db.exec('PRAGMA foreign_keys=ON');

@@ -44,8 +44,9 @@ For branches to connect over the internet, run it on one server behind an HTTPS 
 |---|---|---|---|
 | Open and close the day, sell, record preparation, see orders | Own branch | Own branch | All |
 | Discounts, refunds, stock, purchases, expenses, reports | – | Own branch | All |
+| Ask to buy, receive approved orders | – | Own branch | All |
 | Safe balance, move money from the safe to a bank | – | Own branch | All |
-| Bank accounts, starting balances, counts, money arrived, transfer stock, menu, staff, branches, settings | – | – | Yes |
+| Approve purchase orders, bank accounts, starting balances, counts, money arrived, transfer stock, menu, staff, branches, settings | – | – | Yes |
 
 ## How the numbers work
 
@@ -58,7 +59,9 @@ For branches to connect over the internet, run it on one server behind an HTTPS 
 - A balance is the sum of its movements, so cancelling an expense or correcting a count also corrects the balance. Set each starting balance to the money really there; Easacc balances are not brought in.
 - Card, wallet and app sales wait under "Not in the bank yet" until the owner records that they arrived. The fee taken off is a cost for the whole shop, so it shows only when no branch is chosen.
 - Deposits, withdrawals, transfers and starting balances are not in profit. Differences in later counts are.
-- Kitchen batches (a boba pot, brewed tea, syrups) take their ingredients when they are recorded under Preparation, not when drinks are sold. Their cost counts on that day. What they make is not added to stock, so record a count for items such as syrup.
+- A kitchen batch can make an ingredient (Milk base): its ingredients leave the stock and what came out enters it at their cost, so it counts in profit when a drink that uses it is sold. Set what a batch makes in the item's sizes under Items and prices. The recipes sheet does not say how much a batch gives, so enter that yourself.
+- Purchase orders: a manager asks, the owner chooses the supplier and approves, and each delivery is received as a purchase. What did not arrive stays on the order. Suggested quantities are 7 days of use plus the low-stock level, less stock on hand and on the way.
+- Kitchen batches that make nothing kept in stock (a boba pot, brewed tea) take their ingredients when they are recorded under Preparation, not when drinks are sold. Their cost counts on that day.
 - Loading the recipes sheet again replaces recipes, but loads stock only for branches with no stock changes yet.
 - The owner can correct a wrong average price under Stock. That changes what the stock is worth, not the profit.
 - Net profit = sales after tax − ingredients used − preparation − delivery app commission − waste and count differences − expenses − card and bank fees ± cash over or short. Buying stock is not itself an expense, so do not also enter it under Expenses.

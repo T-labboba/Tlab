@@ -70,6 +70,9 @@ export function createApp({ file = ':memory:', secure = false, setupCode = rando
     return value;
   }
 
+  // A cancelled batch has every movement twice, once each way.
+  const cancelled = moves => { const net = new Map(); for (const m of moves) net.set(m.ingredient_id, (net.get(m.ingredient_id) || 0) + m.qty); return [...net.values()].every(q => Math.abs(q) < 0.001); };
+
   // ---- branch access: everyone except the owner is locked to their own branch ----
   const branchFor = (c, id) => {
     if (c.user.role !== 'owner') return id == null || id === c.user.branch_id ? c.user.branch_id : fail('forbidden', 403);
@@ -109,6 +112,14 @@ export function createApp({ file = ':memory:', secure = false, setupCode = rando
   function restate(shift) {
     const s = shift && get('SELECT * FROM shifts WHERE id=? AND closed_at IS NOT NULL', shift);
     if (s) { const x = shiftTotals(s); run('UPDATE shifts SET expected=?, totals=? WHERE id=?', x.expected, JSON.stringify(x), s.id); }
+  }
+
+  // An order is received once everything on it has arrived, so cancelling a purchase opens it again.
+  function orderState(o) {
+    const items = all(`SELECT oi.*, i.name_en, i.name_ar, i.unit, COALESCE((SELECT avg_cost FROM stock WHERE branch_id=? AND ingredient_id=i.id),0) AS price,
+      (SELECT COALESCE(SUM(pi.qty),0) FROM purchase_items pi JOIN purchases p ON p.id=pi.purchase_id WHERE p.order_id=oi.order_id AND p.voided=0 AND pi.ingredient_id=oi.ingredient_id) AS received
+      FROM purchase_order_items oi JOIN ingredients i ON i.id=oi.ingredient_id WHERE oi.order_id=?`, o.branch_id, o.id).map(i => ({ ...i, left: Math.max(0, Math.round((i.qty - i.received) * 1000) / 1000) }));
+    return { ...o, items, estimate: Math.round(items.reduce((a, i) => a + i.qty * i.price, 0)), status: o.status === 'ordered' && items.every(i => !i.left) ? 'received' : o.status };
   }
 
   // ---- safes and bank accounts ----
@@ -202,7 +213,7 @@ export function createApp({ file = ':memory:', secure = false, setupCode = rando
         categories: all('SELECT * FROM categories'),
         products: all('SELECT * FROM products').map(p => ({ ...p, sizes: (sizes.get(p.id) || []).map(({ std_cost, ...s }) => ({ ...s, ...(staff && { std_cost }), recipe: recipes.get(s.id) || [] })) })),
         toppings: all('SELECT * FROM toppings').map(({ std_cost, ...x }) => (staff ? { ...x, std_cost } : x)),
-        ingredients: staff ? all('SELECT * FROM ingredients') : [],
+        ingredients: staff ? all('SELECT * FROM ingredients') : all('SELECT id,name_en,name_ar,unit FROM ingredients WHERE id IN (SELECT makes_id FROM sizes)'), // a cashier records what batches make
         suppliers: staff ? all('SELECT id,name,phone,active FROM suppliers') : [],
         apps: all(`SELECT ${staff ? '*' : 'id,name,active'} FROM apps`),
         accounts: staff ? all('SELECT * FROM accounts').filter(a => c.user.role === 'owner' || a.branch_id === c.user.branch_id || (a.branch_id === null && a.active)) : []
@@ -311,25 +322,33 @@ export function createApp({ file = ':memory:', secure = false, setupCode = rando
       return { ok: true };
     }],
 
-    // ---- kitchen batches: they take ingredients when made ----
+    // ---- kitchen batches: ingredients go out when made, and what they make comes in at their cost ----
     'GET /api/prep': [ALL, c => {
-      const f = branchFilter(c);
-      return all(`SELECT m.ref, m.branch_id, MAX(m.note) AS note, MIN(m.at) AS at, MAX(u.name) AS user, ABS(SUM(m.qty))<0.001 AS voided FROM stock_moves m JOIN users u ON u.id=m.user_id
-        WHERE m.kind='prep' AND ${f.sql.replace('branch_id', 'm.branch_id')} AND m.day=? GROUP BY m.ref, m.branch_id ORDER BY m.ref DESC`, ...f.args, today());
+      const staff = c.user.role !== 'cashier', f = branchFilter(c), [from, to] = staff && c.query.get('from') ? range(c) : [today(), today()], batches = new Map();
+      for (const m of all(`SELECT m.*, u.name AS user, i.name_en, i.name_ar, i.unit FROM stock_moves m JOIN users u ON u.id=m.user_id JOIN ingredients i ON i.id=m.ingredient_id
+        WHERE m.kind='prep' AND ${f.sql.replace('branch_id', 'm.branch_id')} AND m.day BETWEEN ? AND ? ORDER BY m.id`, ...f.args, from, to)) batches.set(m.ref, [...(batches.get(m.ref) || []), m]);
+      return [...batches].reverse().map(([ref, moves]) => {
+        const voided = cancelled(moves), first = voided ? moves.slice(0, moves.length / 2) : moves, out = first.find(m => m.qty > 0), { branch_id, day, at, user, note } = first[0];
+        return { ref, branch_id, day, at, user, note, voided: voided ? 1 : 0, made: out ? { name_en: out.name_en, name_ar: out.name_ar, unit: out.unit, qty: out.qty } : null, ...(staff && { cost: Math.round(-first.reduce((a, m) => a + (m.qty > 0 ? 0 : m.value), 0)) }) };
+      });
     }],
     'POST /api/prep': [ALL, (c, b) => {
       const branch = activeBranch(c, b.branch_id), s = exists('sizes', b.size_id), p = exists('products', s.product_id), qty = int(b.qty, 1, 20);
       const recipe = all('SELECT * FROM recipes WHERE size_id=?', s.id);
       if (!s.active || !p.active || p.options !== 'prep' || !recipe.length) fail('item_unavailable');
+      if (s.makes_id && b.made == null && !s.makes_qty) fail('made_needed');
+      const made = s.makes_id ? real(b.made ?? s.makes_qty * qty, 0.001) : 0;
       const ref = get("SELECT COALESCE(MAX(ref),0)+1 AS n FROM stock_moves WHERE kind='prep'").n, note = `${qty} × ${p.name_en} · ${s.name_ar}`;
-      for (const r of recipe) move(c, branch, r.ingredient_id, 'prep', -r.qty * qty, { ref, note });
+      let cost = 0;
+      for (const r of recipe) cost -= move(c, branch, r.ingredient_id, 'prep', -r.qty * qty, { ref, note });
+      if (made) move(c, branch, s.makes_id, 'prep', made, { value: cost, ref, note });
       return { ok: true };
     }],
     'POST /api/prep/void': [MANAGE, (c, b) => {
-      const moves = all("SELECT * FROM stock_moves WHERE kind='prep' AND ref=?", int(b.ref, 1));
+      const moves = all("SELECT * FROM stock_moves WHERE kind='prep' AND ref=? ORDER BY id", int(b.ref, 1));
       if (!moves.length) fail('not_found', 404);
       branchFor(c, moves[0].branch_id);
-      if (moves.some(m => m.qty > 0)) fail('already_voided');
+      if (cancelled(moves)) fail('already_voided');
       for (const m of moves) move(c, m.branch_id, m.ingredient_id, 'prep', -m.qty, { value: -m.value, ref: m.ref, note: m.note, day: m.day });
       return { ok: true };
     }],
@@ -381,6 +400,9 @@ export function createApp({ file = ':memory:', secure = false, setupCode = rando
       for (const s of list(b.sizes, 1, 10)) {
         if (s.id != null && exists('sizes', s.id).product_id !== id) fail('not_found', 404);
         const sid = save('sizes', s.id, { product_id: id, ...names(s), price: int(s.price), std_cost: s.std_cost == null ? null : int(s.std_cost), active: 1 }).id;
+        const makes = b.options === 'prep' && s.makes_id != null ? exists('ingredients', s.makes_id).id : null;
+        if ((s.recipe ?? []).some(r => r.ingredient_id === makes)) fail('makes_itself');
+        run('UPDATE sizes SET makes_id=?, makes_qty=? WHERE id=?', makes, makes && s.makes_qty != null ? real(s.makes_qty, 0.001) : null, sid);
         run('DELETE FROM recipes WHERE size_id=?', sid);
         for (const r of list(s.recipe ?? [], 0, 50)) run('INSERT INTO recipes VALUES(?,?,?) ON CONFLICT DO UPDATE SET qty=qty+excluded.qty', sid, exists('ingredients', r.ingredient_id).id, real(r.qty, 0.001));
       }
@@ -450,6 +472,41 @@ export function createApp({ file = ':memory:', secure = false, setupCode = rando
       run('INSERT INTO supplier_payments(at,supplier_id,amount,day,user_id,account_id) VALUES(?,?,?,?,?,?)', new Date().toISOString(), s.id, int(b.amount, 1, left), today(), c.user.id, paidFrom(c, b, null, today()).account);
       return { ok: true };
     }],
+    // ---- purchase orders: a branch asks, the owner approves, and each delivery becomes a purchase ----
+    'GET /api/purchase-orders': [MANAGE, c => {
+      const f = branchFilter(c);
+      return all(`SELECT o.*, s.name AS supplier, u.name AS user FROM purchase_orders o LEFT JOIN suppliers s ON s.id=o.supplier_id JOIN users u ON u.id=o.user_id WHERE ${f.sql.replace('branch_id', 'o.branch_id')} ORDER BY o.id DESC`, ...f.args)
+        .map(orderState).filter((o, i) => i < 20 || o.status === 'requested' || o.status === 'ordered');
+    }],
+    // What to buy: a week of use plus the low-stock level, less what is here and what is already ordered.
+    'GET /api/shortages': [MANAGE, c => {
+      const branch = branchFor(c, c.query.get('branch') ? Number(c.query.get('branch')) : null), coming = new Map();
+      for (const o of all("SELECT * FROM purchase_orders WHERE branch_id=? AND status<>'closed'", branch).map(orderState)) for (const i of o.items) coming.set(i.ingredient_id, (coming.get(i.ingredient_id) || 0) + i.left);
+      return all(`SELECT i.*, COALESCE(s.qty,0) AS qty, (SELECT COALESCE(-SUM(qty),0) FROM stock_moves WHERE branch_id=? AND ingredient_id=i.id AND kind IN ('sale','return','prep') AND day>=?) AS used
+        FROM ingredients i LEFT JOIN stock s ON s.ingredient_id=i.id AND s.branch_id=? WHERE i.active=1 AND i.id NOT IN (SELECT makes_id FROM sizes WHERE active=1 AND makes_id IS NOT NULL)
+        AND (i.id IN (SELECT ingredient_id FROM recipes) OR i.id IN (SELECT ingredient_id FROM toppings WHERE ingredient_id IS NOT NULL)) ORDER BY i.id`, branch, new Date(Date.parse(today()) - 6 * 864e5).toISOString().slice(0, 10), branch)
+        .map(i => ({ ingredient_id: i.id, on_hand: i.qty, low: i.qty <= i.low_level && !coming.get(i.id), need: Math.max(0, Math.ceil(i.used + i.low_level - Math.max(0, i.qty) - (coming.get(i.id) || 0))) }))
+        .filter(i => i.need > 0 || i.low);
+    }],
+    'POST /api/purchase-orders': [MANAGE, (c, b) => {
+      const old = b.id != null ? orderState(owned(c, 'purchase_orders', b.id)) : null, owner = c.user.role === 'owner', approve = b.approve === true;
+      if (approve && !owner) fail('forbidden', 403);
+      if (old && (old.items.some(i => i.received > 0) || !['requested', ...(owner ? ['ordered'] : [])].includes(old.status))) fail('order_closed');
+      const need = b.need_day ? date(b.need_day) : '', supplier = b.supplier_id != null ? exists('suppliers', b.supplier_id).id : null;
+      if (approve && !supplier) fail('need_supplier');
+      const items = list(b.items).map(i => [exists('ingredients', i.ingredient_id).id, real(i.qty, 0.001)]), row = { supplier_id: supplier, status: approve ? 'ordered' : 'requested', need_day: need, note: text(b.note, 200, false) };
+      const { id } = save('purchase_orders', old?.id, old ? row : { ...row, branch_id: activeBranch(c, b.branch_id), day: today(), user_id: c.user.id });
+      run('DELETE FROM purchase_order_items WHERE order_id=?', id);
+      for (const i of items) run('INSERT INTO purchase_order_items VALUES(?,?,?) ON CONFLICT DO UPDATE SET qty=qty+excluded.qty', id, ...i);
+      return { id };
+    }],
+    'POST /api/purchase-orders/close': [MANAGE, (c, b) => {
+      const o = orderState(owned(c, 'purchase_orders', b.id));
+      if (o.status !== 'requested' && c.user.role !== 'owner') fail('forbidden', 403);
+      if (!['requested', 'ordered'].includes(o.status)) fail('order_closed');
+      run("UPDATE purchase_orders SET status='closed' WHERE id=?", o.id);
+      return { ok: true };
+    }],
     'GET /api/purchases': [MANAGE, c => {
       const f = branchFilter(c), [from, to] = range(c);
       return all(`SELECT p.*, s.name AS supplier, (SELECT COALESCE(SUM(amount),0) FROM payments WHERE purchase_id=p.id) AS paid
@@ -460,7 +517,9 @@ export function createApp({ file = ':memory:', secure = false, setupCode = rando
       const branch = activeBranch(c, b.branch_id), day = pastDay(b.day);
       const items = list(b.items).map(i => ({ id: exists('ingredients', i.ingredient_id).id, qty: real(i.qty, 0.001), cost: int(i.cost) }));
       const total = items.reduce((a, i) => a + i.cost, 0), paid = int(b.paid, 0, total);
-      const id = insert('INSERT INTO purchases(branch_id,supplier_id,invoice_no,day,total,user_id) VALUES(?,?,?,?,?,?)', branch, exists('suppliers', b.supplier_id).id, text(b.invoice_no, 40, false), day, total, c.user.id);
+      const order = b.order_id != null ? orderState(owned(c, 'purchase_orders', b.order_id)) : null;
+      if (order && (order.status !== 'ordered' || order.branch_id !== branch || order.supplier_id !== b.supplier_id)) fail('order_closed');
+      const id = insert('INSERT INTO purchases(order_id,branch_id,supplier_id,invoice_no,day,total,user_id) VALUES(?,?,?,?,?,?,?)', order?.id ?? null, branch, exists('suppliers', b.supplier_id).id, text(b.invoice_no, 40, false), day, total, c.user.id);
       for (const i of items) {
         run('INSERT INTO purchase_items VALUES(?,?,?,?)', id, i.id, i.qty, i.cost);
         move(c, branch, i.id, 'purchase', i.qty, { value: i.cost, ref: id, day });

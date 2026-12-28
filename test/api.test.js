@@ -392,12 +392,90 @@ test('safes and banks: every movement reaches its balance, and corrections follo
   assert.equal((await s.owner('accounts', { id: safe, name: 'x', kind: 'bank', active: true })).error, 'invalid_choice');
 });
 
+test('manufacturing: what a batch makes enters the stock at the cost of its ingredients', async t => {
+  const s = await shop(); t.after(s.stop);
+  const ok = async p => { const r = await p; assert.equal(r.error, undefined); return r; };
+  const ing = async name => (await ok(s.owner('ingredients', { name_en: name, name_ar: name, unit: 'ml', low_level: 0, active: true }))).id;
+  const milk = await ing('Milk X'), base = await ing('Milk base X'), names = { name_en: 'Milk base X', name_ar: 'ميلك بيز' };
+  await ok(s.owner('purchases', { branch_id: 1, supplier_id: s.supplier_id, day: s.day, items: [{ ingredient_id: milk, qty: 10000, cost: 50000 }], paid: 0 }));
+  const make = (makes_id, makes_qty, recipe = [{ ingredient_id: milk, qty: 600 }]) => s.owner('products', { ...names, category_id: 1, options: 'prep', active: true, sizes: [{ name_en: 'Full', name_ar: 'كاملة', price: 0, makes_id, makes_qty, recipe }] });
+  assert.equal((await make(milk, 5)).error, 'makes_itself');
+  const { id } = await ok(make(base, null));
+  const size = (await s.owner('bootstrap')).products.find(p => p.id === id).sizes.find(x => x.active !== 0).id;
+  const before = (await report(s)).profit, st = async i => { const x = await stockOf(s, i); return [x.qty, Math.round(x.avg_cost * 1000) / 1000]; };
+
+  assert.equal((await s.cashier('prep', { branch_id: 1, size_id: size, qty: 2 })).error, 'made_needed');
+  await ok(s.cashier('prep', { branch_id: 1, size_id: size, qty: 2, made: 1500 })); // 1200 ml of milk at 5 = 6000
+  assert.deepEqual([await st(milk), await st(base)], [[8800, 5], [1500, 4]]);
+  const r = await report(s);
+  assert.deepEqual([r.prep, r.profit], [0, before]); // it is a cost only when a drink that uses it is sold
+  const [row] = (await s.manager('prep')).rows;
+  assert.deepEqual([row.cost, row.made.qty, row.voided], [6000, 1500, 0]);
+  assert.equal((await s.cashier('prep')).rows[0].cost, undefined);
+  assert.deepEqual((await s.cashier('bootstrap')).ingredients, [{ id: base, name_en: 'Milk base X', name_ar: 'Milk base X', unit: 'ml' }]);
+
+  await ok(s.manager('prep/void', { ref: row.ref }));
+  assert.deepEqual([(await st(milk))[0], (await st(base))[0]], [10000, 0]);
+  assert.equal((await s.manager('prep/void', { ref: row.ref })).error, 'already_voided');
+  const [gone] = (await s.manager('prep')).rows;
+  assert.deepEqual([gone.voided, gone.cost, gone.made.qty], [1, 6000, 1500]);
+  // The usual quantity is used when none is typed.
+  const p = (await s.owner('bootstrap')).products.find(x => x.id === id);
+  await ok(s.owner('products', { ...p, active: true, sizes: [{ ...p.sizes[0], makes_qty: 700 }] }));
+  await ok(s.cashier('prep', { branch_id: 1, size_id: size, qty: 2 }));
+  assert.equal((await st(base))[0], 1400);
+});
+
+test('purchase orders: ask, approve, receive in parts, and reopen when a purchase is cancelled', async t => {
+  const s = await shop(); t.after(s.stop);
+  const ok = async p => { const r = await p; assert.equal(r.error, undefined); return r; };
+  const items = [{ ingredient_id: 1, qty: 1000 }, { ingredient_id: 2, qty: 500 }, { ingredient_id: 1, qty: 500 }];
+  const row = async id => (await s.owner('purchase-orders')).rows.find(o => o.id === id);
+  const { id } = await ok(s.manager('purchase-orders', { branch_id: 1, supplier_id: null, need_day: '', note: 'x', items }));
+  let o = await row(id);
+  assert.deepEqual([o.status, o.items.map(i => i.qty)], ['requested', [1500, 500]]);
+  assert.equal((await s.manager('purchase-orders', { branch_id: 2, items })).status, 403);
+  assert.equal((await s.manager('purchase-orders', { id, items, supplier_id: s.supplier_id, approve: true })).status, 403);
+  assert.equal((await s.cashier('purchase-orders')).status, 403);
+  assert.equal((await s.owner('purchase-orders', { id, items, supplier_id: null, approve: true })).error, 'need_supplier');
+  const got = (qty, extra = {}) => s.manager('purchases', { branch_id: 1, supplier_id: s.supplier_id, day: s.day, paid: 0, order_id: id, items: [{ ingredient_id: 1, qty, cost: 100 }], ...extra });
+  assert.equal((await got(1)).error, 'order_closed'); // not approved yet
+  await ok(s.owner('purchase-orders', { id, items, supplier_id: s.supplier_id, note: '', approve: true }));
+  assert.equal((await s.manager('purchase-orders', { id, items })).error, 'order_closed');
+  assert.equal((await s.manager('purchase-orders/close', { id })).status, 403);
+
+  const stock = (await stockOf(s, 1)).qty;
+  await ok(got(1000));
+  o = await row(id);
+  assert.deepEqual([o.status, o.items[0].received, o.items[0].left, (await stockOf(s, 1)).qty], ['ordered', 1000, 500, stock + 1000]);
+  assert.equal((await s.owner('purchase-orders', { id, items, supplier_id: s.supplier_id, approve: true })).error, 'order_closed');
+  const last = await ok(got(500, { items: [{ ingredient_id: 1, qty: 500, cost: 50 }, { ingredient_id: 2, qty: 600, cost: 50 }] }));
+  assert.equal((await row(id)).status, 'received');
+  assert.equal((await got(1)).error, 'order_closed');
+  await ok(s.manager('purchases/void', { id: last.id }));
+  assert.equal((await row(id)).status, 'ordered');
+  await ok(s.owner('purchase-orders/close', { id }));
+  assert.equal((await got(1)).error, 'order_closed');
+
+  // Shortages count a week of use and the low level, less what is here and what is coming.
+  const i = await ok(s.owner('ingredients', { name_en: 'New', name_ar: 'New', unit: 'g', low_level: 200, active: true }));
+  const p = s.boot.products[0];
+  await ok(s.owner('products', { ...p, active: true, sizes: p.sizes.map(z => ({ ...z, recipe: [{ ingredient_id: i.id, qty: 30 }] })) }));
+  const need = async () => (await s.manager('shortages')).rows.find(x => x.ingredient_id === i.id);
+  assert.equal((await need()).need, 200);
+  await ok(s.owner('stock/adjust', { branch_id: 1, ingredient_id: i.id, kind: 'count', qty: 130, note: '' }));
+  await ok(s.cashier('orders', sale(s, { items: [{ size_id: p.sizes[0].id, sugar: 50, ice: 'less', qty: 1, toppings: [] }] })));
+  assert.deepEqual([(await need()).on_hand, (await need()).need], [100, 130]);
+  await ok(s.manager('purchase-orders', { branch_id: 1, items: [{ ingredient_id: i.id, qty: 130 }] }));
+  assert.equal(await need(), undefined);
+});
+
 test('a database from the first version is upgraded without losing orders', () => {
   const dir = mkdtempSync(join(tmpdir(), 'tlab-')), file = join(dir, 'x.db');
   try {
     const old = new DatabaseSync(file);
     old.exec(`CREATE TABLE branches(id INTEGER PRIMARY KEY, name_en TEXT, name_ar TEXT, active INTEGER); CREATE TABLE users(id INTEGER PRIMARY KEY, username TEXT, name TEXT, pass TEXT, role TEXT, branch_id INTEGER, active INTEGER);
-      CREATE TABLE products(id INTEGER PRIMARY KEY); CREATE TABLE sizes(id INTEGER PRIMARY KEY, product_id INTEGER, active INTEGER, price INTEGER); CREATE TABLE toppings(id INTEGER PRIMARY KEY); CREATE TABLE suppliers(id INTEGER PRIMARY KEY, name TEXT);
+      CREATE TABLE products(id INTEGER PRIMARY KEY, name_en TEXT, name_ar TEXT); CREATE TABLE sizes(id INTEGER PRIMARY KEY, product_id INTEGER, active INTEGER, price INTEGER); CREATE TABLE toppings(id INTEGER PRIMARY KEY); CREATE TABLE suppliers(id INTEGER PRIMARY KEY, name TEXT);
       CREATE TABLE orders(id INTEGER PRIMARY KEY, client_id TEXT, branch_id INTEGER, number INTEGER, user_id INTEGER, day TEXT, at TEXT, subtotal INTEGER, discount INTEGER, tax INTEGER, total INTEGER, cogs INTEGER, payment TEXT CHECK(payment IN ('cash','card','wallet')), status TEXT, refund_note TEXT, refunded_by INTEGER, refunded_at TEXT);
       CREATE TABLE order_items(id INTEGER PRIMARY KEY, order_id INTEGER REFERENCES orders(id), product_id INTEGER);
       INSERT INTO branches VALUES(1,'A','A',1); INSERT INTO users VALUES(1,'o','O','x','owner',NULL,1);
