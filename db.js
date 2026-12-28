@@ -6,11 +6,12 @@ import { dirname } from 'node:path';
 
 const ORDERS = `id INTEGER PRIMARY KEY, client_id TEXT NOT NULL UNIQUE, branch_id INTEGER NOT NULL REFERENCES branches(id), number INTEGER NOT NULL,
   user_id INTEGER NOT NULL REFERENCES users(id), day TEXT NOT NULL, at TEXT NOT NULL, subtotal INTEGER NOT NULL, discount INTEGER NOT NULL,
-  tax INTEGER NOT NULL, total INTEGER NOT NULL, cogs INTEGER NOT NULL, payment TEXT NOT NULL CHECK(payment IN ('cash','card','wallet','app')),
+  tax INTEGER NOT NULL, total INTEGER NOT NULL, cogs INTEGER NOT NULL, payment TEXT NOT NULL CHECK(payment IN ('cash','card','wallet','app','credit')),
   status TEXT NOT NULL DEFAULT 'paid' CHECK(status IN ('paid','refunded')), refund_note TEXT, refunded_by INTEGER REFERENCES users(id), refunded_at TEXT,
   type TEXT NOT NULL DEFAULT 'dine_in' CHECK(type IN ('dine_in','takeaway','delivery')), app_id INTEGER REFERENCES apps(id),
   app_fee INTEGER NOT NULL DEFAULT 0, delivery_fee INTEGER NOT NULL DEFAULT 0, uncosted INTEGER NOT NULL DEFAULT 0,
   shift_id INTEGER REFERENCES shifts(id), refund_shift_id INTEGER REFERENCES shifts(id),
+  customer_id INTEGER REFERENCES customers(id), coupon_id INTEGER REFERENCES coupons(id),
   UNIQUE(branch_id, day, number)`;
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS apps(id INTEGER PRIMARY KEY, name TEXT NOT NULL, percent REAL NOT NULL DEFAULT 0, fixed INTEGER NOT NULL DEFAULT 0, active INTEGER NOT NULL DEFAULT 1);
@@ -67,6 +68,16 @@ CREATE TABLE IF NOT EXISTS settlements(id INTEGER PRIMARY KEY, account_id INTEGE
 CREATE TABLE IF NOT EXISTS purchase_orders(id INTEGER PRIMARY KEY, branch_id INTEGER NOT NULL REFERENCES branches(id), supplier_id INTEGER REFERENCES suppliers(id), status TEXT NOT NULL CHECK(status IN ('requested','ordered','closed')),
   need_day TEXT NOT NULL DEFAULT '', note TEXT NOT NULL DEFAULT '', day TEXT NOT NULL, user_id INTEGER NOT NULL REFERENCES users(id));
 CREATE TABLE IF NOT EXISTS purchase_order_items(order_id INTEGER NOT NULL REFERENCES purchase_orders(id), ingredient_id INTEGER NOT NULL REFERENCES ingredients(id), qty REAL NOT NULL, PRIMARY KEY(order_id, ingredient_id));
+CREATE TABLE IF NOT EXISTS customers(id INTEGER PRIMARY KEY, name TEXT NOT NULL, phone TEXT NOT NULL UNIQUE, address TEXT NOT NULL DEFAULT '', note TEXT NOT NULL DEFAULT '', opening INTEGER NOT NULL DEFAULT 0, credit_limit INTEGER NOT NULL DEFAULT 0, active INTEGER NOT NULL DEFAULT 1);
+CREATE TABLE IF NOT EXISTS customer_payments(id INTEGER PRIMARY KEY, customer_id INTEGER NOT NULL REFERENCES customers(id), branch_id INTEGER REFERENCES branches(id), amount INTEGER NOT NULL, day TEXT NOT NULL, at TEXT NOT NULL,
+  note TEXT NOT NULL DEFAULT '', voided INTEGER NOT NULL DEFAULT 0, user_id INTEGER NOT NULL REFERENCES users(id), shift_id INTEGER REFERENCES shifts(id), account_id INTEGER REFERENCES accounts(id));
+CREATE TABLE IF NOT EXISTS coupons(id INTEGER PRIMARY KEY, code TEXT NOT NULL UNIQUE, kind TEXT NOT NULL CHECK(kind IN ('percent','amount','bogo')), value INTEGER NOT NULL, category_id INTEGER REFERENCES categories(id), min_total INTEGER NOT NULL DEFAULT 0,
+  from_day TEXT NOT NULL DEFAULT '', to_day TEXT NOT NULL DEFAULT '', max_uses INTEGER, active INTEGER NOT NULL DEFAULT 1);
+CREATE TABLE IF NOT EXISTS returns(id INTEGER PRIMARY KEY, order_id INTEGER NOT NULL REFERENCES orders(id), shift_id INTEGER REFERENCES shifts(id), day TEXT NOT NULL, at TEXT NOT NULL, amount INTEGER NOT NULL, whole INTEGER NOT NULL, restock INTEGER NOT NULL, note TEXT NOT NULL, user_id INTEGER NOT NULL REFERENCES users(id));
+CREATE INDEX IF NOT EXISTS returns_order ON returns(order_id);
+CREATE TABLE IF NOT EXISTS return_items(return_id INTEGER NOT NULL REFERENCES returns(id), product_id INTEGER NOT NULL REFERENCES products(id), name_en TEXT NOT NULL, name_ar TEXT NOT NULL, size_en TEXT NOT NULL, size_ar TEXT NOT NULL, qty INTEGER NOT NULL, total INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS purchase_returns(id INTEGER PRIMARY KEY, purchase_id INTEGER NOT NULL REFERENCES purchases(id), day TEXT NOT NULL, amount INTEGER NOT NULL, note TEXT NOT NULL, user_id INTEGER NOT NULL REFERENCES users(id));
+CREATE TABLE IF NOT EXISTS purchase_return_items(return_id INTEGER NOT NULL REFERENCES purchase_returns(id), ingredient_id INTEGER NOT NULL REFERENCES ingredients(id), qty REAL NOT NULL, cost INTEGER NOT NULL);
 CREATE TRIGGER IF NOT EXISTS branch_safe AFTER INSERT ON branches BEGIN INSERT INTO accounts(name,kind,branch_id) VALUES('','safe',NEW.id); END;
 INSERT INTO accounts(name,kind,branch_id) SELECT '','safe',id FROM branches WHERE id NOT IN (SELECT branch_id FROM accounts WHERE branch_id IS NOT NULL);
 `;
@@ -78,6 +89,7 @@ const LEDGER = `DROP VIEW IF EXISTS ledger; CREATE VIEW ledger AS
   UNION ALL SELECT 'd'||d.id, d.account_id, 'drawer', -d.amount, s.day, d.at, NULL, d.note, d.user_id, s.branch_id, 0 FROM drawer_moves d JOIN shifts s ON s.id=d.shift_id WHERE d.account_id IS NOT NULL
   UNION ALL SELECT 'e'||id, account_id, 'expense', -amount, day, at, category, note, user_id, branch_id, voided FROM expenses WHERE account_id IS NOT NULL
   UNION ALL SELECT 'p'||p.id, p.account_id, 'supplier', -p.amount, p.day, p.at, s.name, u.invoice_no, p.user_id, u.branch_id, u.voided FROM payments p JOIN purchases u ON u.id=p.purchase_id JOIN suppliers s ON s.id=u.supplier_id WHERE p.account_id IS NOT NULL
+  UNION ALL SELECT 'c'||p.id, p.account_id, 'customer', p.amount, p.day, p.at, c.name, p.note, p.user_id, p.branch_id, p.voided FROM customer_payments p JOIN customers c ON c.id=p.customer_id WHERE p.account_id IS NOT NULL
   UNION ALL SELECT 'o'||p.id, p.account_id, 'supplier', -p.amount, p.day, p.at, s.name, '', p.user_id, NULL, 0 FROM supplier_payments p JOIN suppliers s ON s.id=p.supplier_id WHERE p.account_id IS NOT NULL;`;
 
 export const DEFAULTS = { shop_name: 'T-Lab Boba', currency: 'EGP', timezone: 'Africa/Cairo', tax_rate: '0', day_start_hour: '0', receipt_note: '', delivery_fees: '' };
@@ -85,12 +97,12 @@ export const DEFAULTS = { shop_name: 'T-Lab Boba', currency: 'EGP', timezone: 'A
 // Brings a database made by the first version up to date. Runs once, all or nothing.
 function upgrade(db) {
   const old = db.prepare("SELECT sql FROM sqlite_master WHERE name='orders'").get();
-  if (!old || old.sql.includes("'app'")) return;
+  if (!old || old.sql.includes("'credit'")) return;
   db.exec('PRAGMA foreign_keys=OFF; BEGIN');
   try {
-    db.exec(`ALTER TABLE products ADD COLUMN options TEXT NOT NULL DEFAULT 'full'; ALTER TABLE sizes ADD COLUMN std_cost INTEGER;
-      ALTER TABLE toppings ADD COLUMN std_cost INTEGER; ALTER TABLE suppliers ADD COLUMN opening INTEGER NOT NULL DEFAULT 0;
-      CREATE TABLE orders_new(${ORDERS});`);
+    if (!old.sql.includes("'app'")) db.exec(`ALTER TABLE products ADD COLUMN options TEXT NOT NULL DEFAULT 'full'; ALTER TABLE sizes ADD COLUMN std_cost INTEGER;
+      ALTER TABLE toppings ADD COLUMN std_cost INTEGER; ALTER TABLE suppliers ADD COLUMN opening INTEGER NOT NULL DEFAULT 0;`);
+    db.exec(`DROP VIEW IF EXISTS ledger; CREATE TABLE orders_new(${ORDERS});`);
     const cols = db.prepare('PRAGMA table_info(orders)').all().map(c => c.name).join();
     db.exec(`INSERT INTO orders_new(${cols}) SELECT ${cols} FROM orders; DROP TABLE orders; ALTER TABLE orders_new RENAME TO orders; COMMIT`);
   } catch (e) { db.exec('ROLLBACK'); throw e; }
@@ -101,6 +113,7 @@ export function openDb(file) {
   const db = new DatabaseSync(file);
   db.exec('PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;');
   upgrade(db);
+  const had = db.prepare("SELECT SUM(name='orders') AS orders, SUM(name='returns') AS returns FROM sqlite_master WHERE type='table'").get();
   db.exec(SCHEMA);
   // Columns added after a shop was already set up.
   for (const [table, column] of [['orders', 'shift_id'], ['orders', 'refund_shift_id'], ['expenses', 'shift_id'], ['payments', 'shift_id'], ...['expenses', 'payments', 'supplier_payments', 'drawer_moves', 'shifts'].map(x => [x, 'account_id'])])
@@ -111,8 +124,13 @@ export function openDb(file) {
   // What a kitchen batch adds to the stock. A batch named like an ingredient it does not use (Milk base) makes that ingredient.
   if (!db.prepare('PRAGMA table_info(sizes)').all().some(c => c.name === 'makes_id')) db.exec(`ALTER TABLE sizes ADD COLUMN makes_id INTEGER REFERENCES ingredients(id); ALTER TABLE sizes ADD COLUMN makes_qty REAL;
     UPDATE sizes SET makes_id=(SELECT i.id FROM ingredients i JOIN products p ON p.id=sizes.product_id WHERE p.options='prep' AND lower(i.name_en)=lower(p.name_en) AND i.id NOT IN (SELECT ingredient_id FROM recipes WHERE size_id=sizes.id) LIMIT 1)`);
+  // Refunds made before returns had their own table.
+  if (had.orders && !had.returns) db.exec(`INSERT INTO returns(order_id,shift_id,day,at,amount,whole,restock,note,user_id)
+      SELECT id,refund_shift_id,COALESCE(date(refunded_at),day),COALESCE(refunded_at,at),total,1,0,COALESCE(refund_note,''),COALESCE(refunded_by,user_id) FROM orders WHERE status='refunded';
+    INSERT INTO return_items SELECT r.id,i.product_id,i.name_en,i.name_ar,i.size_en,i.size_ar,i.qty,i.total FROM returns r JOIN order_items i ON i.order_id=r.order_id`);
   db.exec(LEDGER);
-  db.exec('CREATE INDEX IF NOT EXISTS orders_shift ON orders(shift_id)');
+  db.exec(`CREATE INDEX IF NOT EXISTS orders_shift ON orders(shift_id); CREATE INDEX IF NOT EXISTS orders_customer ON orders(customer_id); CREATE INDEX IF NOT EXISTS orders_coupon ON orders(coupon_id);
+    CREATE INDEX IF NOT EXISTS customer_paid ON customer_payments(customer_id); CREATE INDEX IF NOT EXISTS return_lines ON return_items(return_id);`);
   db.exec('PRAGMA foreign_keys=ON');
   const put = db.prepare('INSERT OR IGNORE INTO settings VALUES(?,?)');
   for (const [k, v] of Object.entries(DEFAULTS)) put.run(k, v);

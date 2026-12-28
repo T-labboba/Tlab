@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { readFileSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { deflateRawSync } from 'node:zlib';
@@ -470,6 +470,124 @@ test('purchase orders: ask, approve, receive in parts, and reopen when a purchas
   assert.equal(await need(), undefined);
 });
 
+test('returns: part of an invoice keeps sales, cash, cost and stock in step', async t => {
+  const s = await shop(); t.after(s.stop);
+  const ok = async p => { const r = await p; assert.equal(r.error, undefined, r.error); return r; };
+  const ing = s.boot.products[0].sizes[0].recipe[0], day = `from=${s.day}&to=${s.day}`;
+  await ok(s.owner('purchases', { branch_id: 1, day: s.day, supplier_id: s.supplier_id, items: s.boot.ingredients.map(i => ({ ingredient_id: i.id, qty: 10000, cost: 100000 })), paid: 0 }));
+  const before = (await stockOf(s, ing.ingredient_id)).qty;
+  const o = await ok(s.manager('orders', sale(s, { discount: 1000, items: [{ size_id: s.size.id, sugar: 50, ice: 'less', qty: 3, toppings: [] }] })));
+  const cogs = (await report(s)).cogs, line = o.items[0].id;
+  assert.equal(o.total, 3 * s.size.price - 1000);
+  assert.equal((await s.cashier('orders/refund', { id: o.id, note: 'x', items: [{ id: line, qty: 1 }] })).status, 403);
+  for (const items of [[], [{ id: line, qty: 4 }], [{ id: line, qty: 0 }], [{ id: 999, qty: 1 }]]) assert.notEqual((await s.manager('orders/refund', { id: o.id, note: 'x', items })).status, 200);
+  const one = await ok(s.manager('orders/refund', { id: o.id, note: 'spilt', restock: true, items: [{ id: line, qty: 1 }] }));
+  assert.equal(one.amount, Math.round(o.total / 3));
+  let r = await report(s), shift = (await s.owner('shift?branch=1')).open;
+  assert.deepEqual([r.sales, r.orders, r.refunds, shift.expected, shift.sales, shift.refunds], [o.total - one.amount, 1, one.amount, o.total - one.amount, o.total, one.amount]);
+  assert.ok(Math.abs(r.cogs - cogs * 2 / 3) <= 1);
+  assert.equal((await stockOf(s, ing.ingredient_id)).qty, before - 2 * ing.qty);
+  const two = await ok(s.manager('orders/refund', { id: o.id, note: 'made', items: [{ id: line, qty: 1 }] })), kept = (await report(s)).cogs;
+  assert.equal(kept, r.cogs); // a made drink stays a cost
+  const last = await ok(s.manager('orders/refund', { id: o.id, note: 'all', restock: true }));
+  assert.equal(one.amount + two.amount + last.amount, o.total);
+  r = await report(s); shift = (await s.owner('shift?branch=1')).open;
+  assert.deepEqual([r.sales, r.orders, r.refunds, shift.expected], [0, 0, o.total, 0]);
+  assert.equal((await stockOf(s, ing.ingredient_id)).qty, before - ing.qty);
+  assert.equal((await s.manager('orders/refund', { id: o.id, note: 'x' })).error, 'already_refunded');
+  const list = await ok(s.manager('returns?' + day));
+  assert.deepEqual([list.orders.length, list.orders.reduce((a, x) => a + x.amount, 0), list.orders.flatMap(x => x.items).reduce((a, i) => a + i.total, 0)], [3, o.total, o.total]);
+  assert.equal((await s.cashier('returns?' + day)).status, 403);
+  assert.equal((await s.manager('returns?branch=2&' + day)).status, 403);
+});
+
+test('returns: goods sent back shrink the purchase and bring back what was overpaid', async t => {
+  const s = await shop(); t.after(s.stop);
+  const ok = async p => { const r = await p; assert.equal(r.error, undefined, r.error); return r; };
+  const i = s.boot.ingredients[0], day = `from=${s.day}&to=${s.day}`, get = async () => (await s.manager('purchases?' + day)).rows[0];
+  await ok(s.owner('shift/cash', { branch_id: 1, kind: 'in', amount: 20000, note: 'float' }));
+  await ok(s.manager('purchases', { branch_id: 1, day: s.day, supplier_id: s.supplier_id, items: [{ ingredient_id: i.id, qty: 1000, cost: 10000 }], paid: 8000, from_drawer: true }));
+  const p = await get(), line = p.items[0].line, cash = async () => (await s.owner('shift?branch=1')).open.expected;
+  assert.equal(await cash(), 12000);
+  assert.equal((await s.manager('purchases/return', { id: p.id, note: 'bad', items: [{ line, qty: 1001 }] })).status, 400);
+  assert.equal((await ok(s.manager('purchases/return', { id: p.id, note: 'bad', items: [{ line, qty: 100 }], from_drawer: true }))).back, 0);
+  assert.deepEqual([(await get()).total, (await stockOf(s, i.id)).qty, await cash()], [9000, 900, 12000]);
+  assert.equal((await ok(s.manager('purchases/return', { id: p.id, note: 'bad', items: [{ line, qty: 400 }], from_drawer: true }))).back, 3000);
+  assert.deepEqual([(await get()).total, (await get()).paid, await cash()], [5000, 5000, 15000]);
+  assert.equal((await ok(s.manager('purchases/return', { id: p.id, note: 'bad', items: [{ line, qty: 500 }], from_drawer: true }))).back, 5000);
+  assert.deepEqual([(await get()).total, (await get()).paid, (await stockOf(s, i.id)).qty, await cash()], [0, 0, 0, 20000]);
+  assert.equal((await ok(s.manager('returns?' + day))).purchases.reduce((a, x) => a + x.amount, 0), 10000);
+});
+
+test('customers: one record per phone, sales on account up to a limit, and payments', async t => {
+  const s = await shop(); t.after(s.stop);
+  const ok = async p => { const r = await p; assert.equal(r.error, undefined, r.error); return r; };
+  const x = await ok(s.cashier('customers', { name: 'Mona', phone: '+20 100 000 0001', credit_limit: 99999 }));
+  assert.deepEqual([x.phone, x.credit_left], ['01000000001', 0]); // only the owner gives credit
+  assert.equal((await s.cashier('customers', { name: 'Other', phone: '٠١٠٠٠٠٠٠٠٠١' })).error, 'phone_taken');
+  assert.equal((await s.cashier('customers', { name: 'Other', phone: '123' })).error, 'invalid_phone');
+  assert.equal((await s.cashier('customers', { id: x.id, name: 'Other', phone: x.phone })).status, 403);
+  assert.equal((await s.cashier('customers')).status, 403);
+  assert.equal((await s.cashier('customers/find?q=01')).error, 'search_short');
+  assert.equal((await s.cashier('customers/find?q=%25%25%25')).rows.length, 0);
+  for (const q of ['0000001', 'mon']) assert.deepEqual((await s.cashier('customers/find?q=' + q)).rows.map(c => c.id), [x.id]);
+  const buy = over => s.cashier('orders', sale(s, { payment: 'credit', customer_id: x.id, ...over }));
+  assert.equal((await buy()).error, 'credit_limit');
+  assert.equal((await buy({ customer_id: undefined })).error, 'need_customer');
+  const price = 2 * (s.size.price + s.boot.toppings[0].price);
+  await ok(s.owner('customers', { id: x.id, name: 'Mona', phone: x.phone, credit_limit: price + 500, opening: 500 }));
+  const o = await ok(buy());
+  assert.equal(o.customer.name, 'Mona');
+  assert.equal((await buy()).error, 'credit_limit');
+  const owes = async () => (await s.manager('customers')).rows[0].balance, cash = async () => (await s.owner('shift?branch=1')).open.expected;
+  assert.deepEqual([await owes(), await cash(), (await s.owner('money?' + `from=${s.day}&to=${s.day}`)).customers], [price + 500, 0, price + 500]);
+  assert.equal((await s.manager('customers/pay', { id: x.id, amount: price + 501, from_drawer: true })).status, 400);
+  assert.equal((await s.cashier('customers/pay', { id: x.id, amount: 500, from_drawer: true })).status, 403);
+  const paid = await ok(s.manager('customers/pay', { id: x.id, amount: 500, from_drawer: true }));
+  assert.deepEqual([await owes(), await cash()], [price, 500]);
+  await ok(s.manager('customers/unpay', { id: paid.id }));
+  assert.equal((await s.manager('customers/unpay', { id: paid.id })).error, 'already_voided');
+  assert.deepEqual([await owes(), await cash()], [price + 500, 0]);
+  const safe = s.boot.accounts.find(a => a.branch_id === 1).id, held = async () => (await s.owner('money?' + `from=${s.day}&to=${s.day}`)).accounts.find(a => a.id === safe).balance;
+  await ok(s.owner('customers/pay', { id: x.id, amount: 500, account_id: safe }));
+  assert.deepEqual([await owes(), await held()], [price, 500]);
+  await ok(s.manager('orders/refund', { id: o.id, note: 'x' }));
+  const d = await ok(s.manager('customers/statement?id=' + x.id));
+  assert.deepEqual([d.customer.balance, d.orders.length, d.payments.length, await cash()], [0, 1, 2, 0]);
+});
+
+test('coupons: the server works out the discount and keeps the conditions', async t => {
+  const s = await shop(); t.after(s.stop);
+  const ok = async p => { const r = await p; assert.equal(r.error, undefined, r.error); return r; };
+  const top = s.boot.toppings[0].price, unit = s.size.price + top, make = o => ok(s.owner('coupons', { kind: 'percent', value: 10, ...o }));
+  assert.equal((await s.manager('coupons', { code: 'M', kind: 'percent', value: 10 })).status, 403);
+  assert.equal((await s.owner('coupons', { code: 'M', kind: 'percent', value: 101 })).status, 400);
+  const id = (await make({ code: 'ten', max_uses: 1 })).id;
+  assert.equal((await s.owner('coupons', { code: 'TEN', kind: 'percent', value: 5 })).error, 'code_taken');
+  await make({ code: 'bogo', kind: 'bogo' }); await make({ code: 'off', kind: 'amount', value: 1000, min_total: 10 * unit });
+  await make({ code: 'old', to_day: '2020-01-01' }); await make({ code: 'cat', category_id: s.boot.categories.at(-1).id }); await make({ code: 'gone', active: 0 });
+  const buy = (coupon, over) => s.cashier('orders', sale(s, { coupon, ...over }));
+  for (const [code, error] of [['none', 'coupon_unknown'], ['gone', 'coupon_unknown'], ['old', 'coupon_expired'], ['off', 'coupon_min']]) assert.equal((await buy(code)).error, error);
+  if (s.boot.categories.at(-1).id !== s.boot.products[0].category_id) assert.equal((await buy('cat')).error, 'coupon_no_items');
+  assert.equal((await buy('Ten', { expected_total: 2 * unit })).error, 'price_changed');
+  const o = await ok(buy('Ten', { expected_total: Math.round(2 * unit * 0.9) }));
+  assert.deepEqual([o.coupon, o.discount], ['TEN', Math.round(2 * unit * 0.1)]);
+  assert.equal((await buy('ten')).error, 'coupon_used');
+  await ok(s.manager('orders/refund', { id: o.id, note: 'x' })); // a refunded sale gives the use back
+  assert.equal((await ok(s.owner('coupons'))).rows.find(c => c.id === id).uses, 0);
+  const line = qty => [{ size_id: s.size.id, sugar: 50, ice: 'less', qty, toppings: [1] }];
+  assert.deepEqual([(await ok(buy('bogo', { items: line(3) }))).discount, (await ok(buy('bogo', { items: line(4) }))).discount], [s.size.price, 2 * s.size.price]); // toppings are paid
+  assert.equal((await buy('bogo', { items: line(1) })).error, 'coupon_no_items');
+});
+
+test('no label is written twice', () => {
+  const src = readFileSync(new URL('../public/i18n.js', import.meta.url), 'utf8'), at = src.indexOf('const E');
+  for (const part of [src.slice(0, at), src.slice(at)]) {
+    const keys = [...part.matchAll(/(\w+): \['/g)].map(m => m[1]);
+    assert.deepEqual(keys.filter((k, i) => keys.indexOf(k) !== i), []);
+  }
+});
+
 test('a database from the first version is upgraded without losing orders', () => {
   const dir = mkdtempSync(join(tmpdir(), 'tlab-')), file = join(dir, 'x.db');
   try {
@@ -477,15 +595,19 @@ test('a database from the first version is upgraded without losing orders', () =
     old.exec(`CREATE TABLE branches(id INTEGER PRIMARY KEY, name_en TEXT, name_ar TEXT, active INTEGER); CREATE TABLE users(id INTEGER PRIMARY KEY, username TEXT, name TEXT, pass TEXT, role TEXT, branch_id INTEGER, active INTEGER);
       CREATE TABLE products(id INTEGER PRIMARY KEY, name_en TEXT, name_ar TEXT); CREATE TABLE sizes(id INTEGER PRIMARY KEY, product_id INTEGER, active INTEGER, price INTEGER); CREATE TABLE toppings(id INTEGER PRIMARY KEY); CREATE TABLE suppliers(id INTEGER PRIMARY KEY, name TEXT);
       CREATE TABLE orders(id INTEGER PRIMARY KEY, client_id TEXT, branch_id INTEGER, number INTEGER, user_id INTEGER, day TEXT, at TEXT, subtotal INTEGER, discount INTEGER, tax INTEGER, total INTEGER, cogs INTEGER, payment TEXT CHECK(payment IN ('cash','card','wallet')), status TEXT, refund_note TEXT, refunded_by INTEGER, refunded_at TEXT);
-      CREATE TABLE order_items(id INTEGER PRIMARY KEY, order_id INTEGER REFERENCES orders(id), product_id INTEGER);
+      CREATE TABLE order_items(id INTEGER PRIMARY KEY, order_id INTEGER REFERENCES orders(id), product_id INTEGER, name_en TEXT, name_ar TEXT, size_en TEXT, size_ar TEXT, qty INTEGER, total INTEGER);
       INSERT INTO branches VALUES(1,'A','A',1); INSERT INTO users VALUES(1,'o','O','x','owner',NULL,1);
-      INSERT INTO orders VALUES(7,'k',1,1,1,'2020-01-01','x',100,0,0,100,0,'cash','paid',NULL,NULL,NULL); INSERT INTO order_items VALUES(1,7,1);`);
+      INSERT INTO products VALUES(1,'P','P');
+      INSERT INTO orders VALUES(7,'k',1,1,1,'2020-01-01','x',100,0,0,100,0,'cash','paid',NULL,NULL,NULL),(8,'r',1,2,1,'2020-01-01','x',50,0,0,50,0,'cash','refunded','cold',1,'2020-01-02T10:00:00Z');
+      INSERT INTO order_items VALUES(1,7,1,'P','P','S','S',1,100),(2,8,1,'P','P','S','S',1,50);`);
     old.close();
     for (let i = 0; i < 2; i++) {
       const db = openDb(file);
       const { type, total } = db.prepare('SELECT * FROM orders WHERE id=7').get();
       assert.deepEqual([type, total], ['dine_in', 100]);
       assert.equal(db.prepare('SELECT COUNT(*) AS n FROM accounts').get().n, 1); // one safe, made once
+      const back = db.prepare('SELECT r.day, r.amount, r.note, i.total FROM returns r JOIN return_items i ON i.return_id=r.id').all(); // the old refund is listed, once
+      assert.deepEqual(back.map(r => ({ ...r })), [{ day: '2020-01-02', amount: 50, note: 'cold', total: 50 }]);
       db.prepare('SELECT * FROM ledger').all();
       for (const [table, column] of [['orders', 'shift_id'], ['orders', 'refund_shift_id'], ['expenses', 'shift_id']]) db.prepare(`SELECT ${column} FROM ${table}`).all();
       assert.match(db.prepare("SELECT sql FROM sqlite_master WHERE name='order_items'").get().sql, /REFERENCES orders\(id\)/);

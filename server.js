@@ -4,6 +4,7 @@ import { randomBytes, scryptSync, timingSafeEqual, createHash } from 'node:crypt
 import { extname, join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { openDb, loadSampleMenu, DEFAULTS } from './db.js';
+import { couponCut } from './public/offers.js';
 import { parseCopy, loadCopy, parseSheet, loadSheet } from './import.js';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -23,6 +24,8 @@ const int = (v, min = 0, max = 1e10) => (Number.isSafeInteger(v) && v >= min && 
 const real = (v, min = 0, max = 1e9) => (typeof v === 'number' && Number.isFinite(v) && v >= min && v <= max ? v : fail('invalid_number'));
 const oneOf = (v, list) => (list.includes(v) ? v : fail('invalid_choice'));
 const list = (v, min = 1, max = 200) => (Array.isArray(v) && v.length >= min && v.length <= max ? v : fail('invalid_list'));
+// Phones are kept as local digits, so 0100…, +20 100… and Arabic numerals find the same customer.
+const digits = v => String(v).replace(/[٠-٩]/g, x => '٠١٢٣٤٥٦٧٨٩'.indexOf(x)).replace(/\D/g, '').replace(/^(00)?20(?=1\d{9}$)/, '0');
 const flag = v => (v === false || v === 0 ? 0 : 1);
 const date = v => (typeof v === 'string' && /^\d{4}-\d\d-\d\d$/.test(v) && !isNaN(Date.parse(v)) && new Date(v).toISOString().startsWith(v) ? v : fail('invalid_date'));
 
@@ -93,7 +96,9 @@ export function createApp({ file = ':memory:', secure = false, setupCode = rando
   const orderDetail = o => ({
     ...o, items: all('SELECT * FROM order_items WHERE order_id=?', o.id).map(i => ({ ...i, toppings: JSON.parse(i.toppings) })),
     ...get('SELECT u.name AS cashier, b.name_en AS branch_en, b.name_ar AS branch_ar FROM users u, branches b WHERE u.id=? AND b.id=?', o.user_id, o.branch_id),
-    app: o.app_id ? get('SELECT name FROM apps WHERE id=?', o.app_id).name : null
+    app: o.app_id ? get('SELECT name FROM apps WHERE id=?', o.app_id).name : null,
+    customer: o.customer_id ? get('SELECT name,phone,address FROM customers WHERE id=?', o.customer_id) : null, coupon: o.coupon_id ? get('SELECT code FROM coupons WHERE id=?', o.coupon_id).code : null,
+    returned: all('SELECT i.* FROM return_items i JOIN returns r ON r.id=i.return_id WHERE r.order_id=? AND r.whole=0', o.id)
   });
 
   // ---- the open day (shift) of a branch and its cash drawer ----
@@ -102,16 +107,46 @@ export function createApp({ file = ':memory:', secure = false, setupCode = rando
   // Everything that passed through the shift. A refund leaves the drawer of the shift that paid it back.
   function shiftTotals(s) {
     const by = (sql, ...a) => Object.fromEntries(all(sql, ...a).map(r => [r.k, r.v]));
-    const paid = by('SELECT payment AS k, SUM(total) AS v FROM orders WHERE shift_id=? GROUP BY payment', s.id), back = by('SELECT payment AS k, SUM(total) AS v FROM orders WHERE refund_shift_id=? GROUP BY payment', s.id);
+    const paid = by('SELECT payment AS k, SUM(total+(SELECT COALESCE(SUM(amount),0) FROM returns WHERE order_id=orders.id AND whole=0)) AS v FROM orders WHERE shift_id=? GROUP BY payment', s.id), back = by('SELECT o.payment AS k, SUM(r.amount) AS v FROM returns r JOIN orders o ON o.id=r.order_id WHERE r.shift_id=? GROUP BY o.payment', s.id);
     const { orders, discounts } = get('SELECT COUNT(*) AS orders, COALESCE(SUM(discount),0) AS discounts FROM orders WHERE shift_id=?', s.id);
     const { cash_in, cash_out } = get('SELECT COALESCE(SUM(amount) FILTER(WHERE amount>0),0) AS cash_in, COALESCE(-SUM(amount) FILTER(WHERE amount<0),0) AS cash_out FROM drawer_moves WHERE shift_id=?', s.id);
-    const expenses = get('SELECT COALESCE(SUM(amount),0) AS v FROM expenses WHERE shift_id=? AND voided=0', s.id).v, suppliers = get('SELECT COALESCE(SUM(p.amount),0) AS v FROM payments p JOIN purchases u ON u.id=p.purchase_id WHERE p.shift_id=? AND u.voided=0', s.id).v, sum = o => Object.values(o).reduce((a, v) => a + v, 0);
-    return { orders, discounts, paid, sales: sum(paid), refunds: sum(back), cash_refunds: back.cash || 0, cash_in, cash_out, expenses, suppliers, expected: s.opening + (paid.cash || 0) - (back.cash || 0) + cash_in - cash_out - expenses - suppliers };
+    const expenses = get('SELECT COALESCE(SUM(amount),0) AS v FROM expenses WHERE shift_id=? AND voided=0', s.id).v, suppliers = get('SELECT COALESCE(SUM(p.amount),0) AS v FROM payments p JOIN purchases u ON u.id=p.purchase_id WHERE p.shift_id=? AND u.voided=0', s.id).v, customers = get('SELECT COALESCE(SUM(amount),0) AS v FROM customer_payments WHERE shift_id=? AND voided=0', s.id).v, sum = o => Object.values(o).reduce((a, v) => a + v, 0);
+    return { orders, discounts, paid, sales: sum(paid), refunds: sum(back), cash_refunds: back.cash || 0, cash_in, cash_out, expenses, suppliers, customers, expected: s.opening + (paid.cash || 0) - (back.cash || 0) + cash_in - cash_out - expenses - suppliers + customers };
   }
   // Cancelling something paid from the drawer of a closed shift changes what that drawer should have held.
   function restate(shift) {
     const s = shift && get('SELECT * FROM shifts WHERE id=? AND closed_at IS NOT NULL', shift);
     if (s) { const x = shiftTotals(s); run('UPDATE shifts SET expected=?, totals=? WHERE id=?', x.expected, JSON.stringify(x), s.id); }
+  }
+
+  // Returns ingredients to stock and gives their value. A whole invoice uses exactly what the sale took; a part uses the recipe, never more than the sale took.
+  function giveBack(c, o, take, whole) {
+    const took = new Map(all("SELECT ingredient_id, -SUM(qty) AS qty, -SUM(value) AS value FROM stock_moves WHERE kind IN ('sale','return') AND ref=? GROUP BY ingredient_id", o.id).map(m => [m.ingredient_id, m])), back = new Map();
+    const fresh = whole && !get('SELECT 1 FROM returns WHERE order_id=?', o.id), use = (i, q) => back.set(i, (back.get(i) || 0) + q);
+    let value = 0;
+    if (fresh) for (const m of took.values()) use(m.ingredient_id, m.qty);
+    else for (const i of take) {
+      const recipe = all('SELECT * FROM recipes WHERE size_id=?', i.size_id);
+      for (const r of recipe) use(r.ingredient_id, r.qty * i.back);
+      if (!recipe.length) value += (get('SELECT std_cost FROM sizes WHERE id=?', i.size_id).std_cost ?? 0) * i.back;
+      for (const x of JSON.parse(i.toppings)) { const p = get('SELECT * FROM toppings WHERE id=?', x.id); if (p.ingredient_id) use(p.ingredient_id, p.qty * i.back); else value += (p.std_cost ?? 0) * i.back; }
+    }
+    for (const [id, q] of back) {
+      const m = took.get(id), qty = Math.min(q, m?.qty ?? 0);
+      if (qty > 0.0005) { const v = m.value * qty / m.qty; move(c, o.branch_id, id, 'return', qty, { value: v, ref: o.id }); value += v; }
+    }
+    return fresh ? o.cogs : value;
+  }
+
+  // ---- customers and coupons ----
+  const owes = x => x.opening + get("SELECT COALESCE(SUM(total),0) AS v FROM orders WHERE customer_id=? AND payment='credit' AND status='paid'", x.id).v - get('SELECT COALESCE(SUM(amount),0) AS v FROM customer_payments WHERE customer_id=? AND voided=0', x.id).v;
+  const forTill = x => ({ id: x.id, name: x.name, phone: x.phone, address: x.address, credit_left: x.credit_limit ? Math.max(0, x.credit_limit - owes(x)) : 0 });
+  function couponFor(code) {
+    const x = get('SELECT * FROM coupons WHERE code=?', text(code, 30).toUpperCase()), day = today();
+    if (!x || !x.active) fail('coupon_unknown');
+    if ((x.from_day && day < x.from_day) || (x.to_day && day > x.to_day)) fail('coupon_expired');
+    if (x.max_uses && get("SELECT COUNT(*) AS n FROM orders WHERE coupon_id=? AND status='paid'", x.id).n >= x.max_uses) fail('coupon_used');
+    return x;
   }
 
   // An order is received once everything on it has arrived, so cancelling a purchase opens it again.
@@ -228,7 +263,9 @@ export function createApp({ file = ':memory:', secure = false, setupCode = rando
       const shift = needShift(branch);
       const type = oneOf(b.type ?? 'dine_in', ['dine_in', 'takeaway', 'delivery']), app = b.app_id ? exists('apps', b.app_id) : null;
       if (app && (type !== 'delivery' || !app.active)) fail('invalid_choice');
-      const payment = oneOf(b.payment, app ? ['app', 'cash', 'card', 'wallet'] : ['cash', 'card', 'wallet']);
+      const payment = oneOf(b.payment, app ? ['app', 'cash', 'card', 'wallet'] : ['cash', 'card', 'wallet', 'credit']);
+      const customer = b.customer_id != null ? exists('customers', b.customer_id) : null, coupon = b.coupon ? couponFor(b.coupon) : null, priced = [];
+      if ((payment === 'credit' && !customer) || customer?.active === 0) fail('need_customer');
       const fees = settings().delivery_fees.split(',').filter(Boolean).map(x => Math.round(x * 100));
       const fee = b.delivery_fee ? oneOf(b.delivery_fee, type === 'delivery' ? fees : []) : 0;
       let subtotal = 0, standard = 0, uncosted = 0;
@@ -248,17 +285,19 @@ export function createApp({ file = ':memory:', secure = false, setupCode = rando
         if (!recipe.length) fixed(s, qty);
         for (const r of recipe) use(r.ingredient_id, r.qty * qty);
         const unit = s.price + tops.reduce((a, t) => a + t.price, 0);
-        subtotal += unit * qty;
+        subtotal += unit * qty; priced.push({ category_id: p.category_id, price: s.price, unit, qty });
         return [p.id, s.id, p.name_en, p.name_ar, s.name_en, s.name_ar, oneOf(it.sugar, [0, 25, 50, 75, 100]), oneOf(it.ice, ['none', 'less', 'normal']), JSON.stringify(tops), qty, unit, unit * qty];
       });
-      const discount = int(b.discount ?? 0, 0, subtotal);
-      if (discount && c.user.role === 'cashier') fail('forbidden', 403);
+      const typed = int(b.discount ?? 0, 0, subtotal), discount = coupon ? couponCut(coupon, priced) : typed;
+      if (coupon && !discount) fail(subtotal < coupon.min_total ? 'coupon_min' : 'coupon_no_items');
+      if (typed && c.user.role === 'cashier') fail('forbidden', 403);
       const total = subtotal - discount + fee, rate = Number(settings().tax_rate);
       if (b.expected_total !== undefined && b.expected_total !== total) fail('price_changed', 409);
+      if (payment === 'credit' && total > forTill(customer).credit_left) fail('credit_limit');
       const day = today(), number = get('SELECT COALESCE(MAX(number),0)+1 AS n FROM orders WHERE branch_id=? AND day=?', branch, day).n;
-      const id = insert('INSERT INTO orders(client_id,branch_id,number,user_id,day,at,subtotal,discount,tax,total,cogs,payment,type,app_id,app_fee,delivery_fee,uncosted,shift_id) VALUES(?,?,?,?,?,?,?,?,?,?,0,?,?,?,?,?,?,?)',
+      const id = insert('INSERT INTO orders(client_id,branch_id,number,user_id,day,at,subtotal,discount,tax,total,cogs,payment,type,app_id,app_fee,delivery_fee,uncosted,shift_id,customer_id,coupon_id) VALUES(?,?,?,?,?,?,?,?,?,?,0,?,?,?,?,?,?,?,?,?)',
         key, branch, number, c.user.id, day, new Date().toISOString(), subtotal, discount, Math.round(total * rate / (100 + rate)), total, payment,
-        type, app?.id ?? null, app ? Math.min(total, Math.round((total - fee) * app.percent / 100) + app.fixed) : 0, fee, uncosted, shift.id);
+        type, app?.id ?? null, app ? Math.min(total, Math.round((total - fee) * app.percent / 100) + app.fixed) : 0, fee, uncosted, shift.id, customer?.id ?? null, coupon?.id ?? null);
       for (const l of lines) run('INSERT INTO order_items(order_id,product_id,size_id,name_en,name_ar,size_en,size_ar,sugar,ice,toppings,qty,unit_price,total) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)', id, ...l);
       let cost = standard;
       for (const [i, q] of used) cost -= move(c, branch, i, 'sale', -q, { ref: id, day });
@@ -273,14 +312,87 @@ export function createApp({ file = ':memory:', secure = false, setupCode = rando
         return o;
       });
     }],
+    // All of an invoice, or some of its drinks. A part shrinks the invoice, so every report follows; `returns` keeps what came back.
     'POST /api/orders/refund': [MANAGE, (c, b) => {
-      const o = owned(c, 'orders', b.id);
+      const o = owned(c, 'orders', b.id), items = all('SELECT * FROM order_items WHERE order_id=?', o.id), note = text(b.note, 200), restock = b.restock === true;
       if (o.status !== 'paid') fail('already_refunded');
-      const shift = o.payment === 'cash' ? needShift(o.branch_id) : openShift(o.branch_id);
+      const asked = b.items == null ? null : new Map(list(b.items).map(x => [x.id, x.qty]));
+      if (asked && [...asked.keys()].some(id => !items.some(i => i.id === id))) fail('not_found', 404);
+      const take = items.map(i => ({ ...i, back: asked ? int(asked.get(i.id) ?? 0, 0, i.qty) : i.qty })).filter(i => i.back);
+      if (!take.length) fail('invalid_list');
+      const whole = take.reduce((a, i) => a + i.back, 0) === items.reduce((a, i) => a + i.qty, 0), gross = take.reduce((a, i) => a + i.unit_price * i.back, 0), net = o.subtotal ? (o.subtotal - o.discount) / o.subtotal : 0;
+      const amount = whole ? o.total : Math.round(gross * net), shift = o.payment === 'cash' ? needShift(o.branch_id) : openShift(o.branch_id);
       // Unmade drinks return their ingredients; made drinks stay as a cost.
-      if (b.restock) for (const m of all("SELECT * FROM stock_moves WHERE kind='sale' AND ref=?", o.id)) move(c, o.branch_id, m.ingredient_id, 'return', -m.qty, { value: -m.value, ref: o.id });
-      run("UPDATE orders SET status='refunded', refund_note=?, refunded_by=?, refunded_at=?, cogs=?, refund_shift_id=? WHERE id=?", text(b.note, 200), c.user.id, new Date().toISOString(), b.restock ? 0 : o.cogs, shift?.id ?? null, o.id);
+      const cogs = restock ? Math.max(0, Math.round(o.cogs - giveBack(c, o, take, whole))) : o.cogs, now = new Date().toISOString();
+      const id = insert('INSERT INTO returns(order_id,shift_id,day,at,amount,whole,restock,note,user_id) VALUES(?,?,?,?,?,?,?,?,?)', o.id, shift?.id ?? null, today(), now, amount, whole ? 1 : 0, restock ? 1 : 0, note, c.user.id);
+      let left = whole ? amount - o.delivery_fee : amount;
+      take.forEach((i, k) => { const part = k === take.length - 1 ? left : Math.round(i.unit_price * i.back * net); left -= part; run('INSERT INTO return_items VALUES(?,?,?,?,?,?,?,?)', id, i.product_id, i.name_en, i.name_ar, i.size_en, i.size_ar, i.back, part); });
+      if (whole) run("UPDATE orders SET status='refunded', refund_note=?, refunded_by=?, refunded_at=?, cogs=?, refund_shift_id=? WHERE id=?", note, c.user.id, now, cogs, shift?.id ?? null, o.id);
+      else {
+        const total = o.total - amount, subtotal = o.subtotal - gross, drinks = o.total - o.delivery_fee, keep = x => Math.round(x * (drinks ? (total - o.delivery_fee) / drinks : 0));
+        run('UPDATE orders SET subtotal=?, discount=?, total=?, tax=?, app_fee=?, uncosted=?, cogs=? WHERE id=?', subtotal, subtotal + o.delivery_fee - total, total, o.total ? Math.round(o.tax * total / o.total) : 0, keep(o.app_fee), Math.round(o.uncosted * subtotal / o.subtotal), cogs, o.id);
+        for (const i of take) if (i.back === i.qty) run('DELETE FROM order_items WHERE id=?', i.id); else run('UPDATE order_items SET qty=?, total=? WHERE id=?', i.qty - i.back, i.unit_price * (i.qty - i.back), i.id);
+      }
+      return { ok: true, amount };
+    }],
+    'GET /api/returns': [MANAGE, c => {
+      const f = branchFilter(c), [from, to] = range(c), of = x => f.sql.replace('branch_id', x + '.branch_id');
+      return {
+        orders: all(`SELECT r.*, o.number, o.day AS sold, o.branch_id, o.type, o.payment, u.name AS user, cu.name AS customer FROM returns r JOIN orders o ON o.id=r.order_id JOIN users u ON u.id=r.user_id LEFT JOIN customers cu ON cu.id=o.customer_id WHERE ${of('o')} AND r.day BETWEEN ? AND ? ORDER BY r.id DESC`, ...f.args, from, to)
+          .map(r => ({ ...r, items: all('SELECT * FROM return_items WHERE return_id=?', r.id) })),
+        purchases: all(`SELECT r.*, p.branch_id, p.invoice_no, s.name AS supplier, u.name AS user FROM purchase_returns r JOIN purchases p ON p.id=r.purchase_id JOIN suppliers s ON s.id=p.supplier_id JOIN users u ON u.id=r.user_id WHERE ${of('p')} AND r.day BETWEEN ? AND ? ORDER BY r.id DESC`, ...f.args, from, to)
+          .map(r => ({ ...r, items: all('SELECT x.*, i.name_en, i.name_ar, i.unit FROM purchase_return_items x JOIN ingredients i ON i.id=x.ingredient_id WHERE return_id=?', r.id) }))
+      };
+    }],
+
+    // ---- customers: shared by all branches ----
+    'GET /api/customers': [MANAGE, () => all(`SELECT c.*, (SELECT COUNT(*) FROM orders WHERE customer_id=c.id AND status='paid') AS orders, (SELECT COALESCE(SUM(total),0) FROM orders WHERE customer_id=c.id AND status='paid') AS spent, (SELECT MAX(day) FROM orders WHERE customer_id=c.id) AS last FROM customers c ORDER BY c.name`).map(x => ({ ...x, balance: owes(x) }))],
+    // The till looks customers up by a part of the phone or name; it never gets the whole list.
+    'GET /api/customers/find': [ALL, c => {
+      const q = text(c.query.get('q'), 60), d = digits(q), like = x => `%${x.replace(/[\\%_]/g, '\\$&')}%`;
+      if (q.length < 3) fail('search_short');
+      return all("SELECT * FROM customers WHERE active=1 AND (name LIKE ? ESCAPE '\\' OR (?<>'' AND phone LIKE ? ESCAPE '\\')) ORDER BY name LIMIT 8", like(q), d.length > 2 ? d : '', like(d)).map(forTill);
+    }],
+    'GET /api/customers/statement': [MANAGE, c => {
+      const x = exists('customers', Number(c.query.get('id')));
+      return {
+        customer: { ...x, balance: owes(x) },
+        orders: all('SELECT id,number,branch_id,day,at,total,payment,status FROM orders WHERE customer_id=? ORDER BY id', x.id),
+        payments: all('SELECT p.*, u.name AS user FROM customer_payments p JOIN users u ON u.id=p.user_id WHERE customer_id=? ORDER BY p.id', x.id),
+        items: all("SELECT MAX(i.name_en) AS name_en, MAX(i.name_ar) AS name_ar, i.product_id, SUM(i.qty) AS qty, SUM(i.total) AS total FROM order_items i JOIN orders o ON o.id=i.order_id WHERE o.customer_id=? AND o.status='paid' GROUP BY i.product_id ORDER BY qty DESC LIMIT 10", x.id)
+      };
+    }],
+    'POST /api/customers': [ALL, (c, b) => {
+      const phone = digits(text(b.phone, 30)), owner = c.user.role === 'owner';
+      if (b.id != null && c.user.role === 'cashier') fail('forbidden', 403);
+      if (phone.length < 8 || phone.length > 15) fail('invalid_phone');
+      const same = get('SELECT id FROM customers WHERE phone=?', phone);
+      if (same && same.id !== b.id) fail('phone_taken');
+      const row = { name: text(b.name), phone, address: text(b.address, 200, false), note: text(b.note, 200, false), ...(b.active !== undefined && { active: flag(b.active) }) };
+      // Only the owner decides who may buy on account, and what they owed before the system.
+      if (owner && b.credit_limit !== undefined) Object.assign(row, { credit_limit: int(b.credit_limit), opening: int(b.opening ?? 0) });
+      return forTill(exists('customers', save('customers', b.id, row).id));
+    }],
+    'POST /api/customers/pay': [MANAGE, (c, b) => {
+      const x = exists('customers', b.id), branch = b.branch_id == null && c.user.role === 'owner' ? null : branchFor(c, b.branch_id), by = paidFrom(c, b, branch, today());
+      return { id: insert('INSERT INTO customer_payments(customer_id,branch_id,amount,day,at,note,user_id,shift_id,account_id) VALUES(?,?,?,?,?,?,?,?,?)', x.id, branch, int(b.amount, 1, Math.max(0, owes(x))), today(), new Date().toISOString(), text(b.note, 200, false), c.user.id, by.shift, by.account) };
+    }],
+    'POST /api/customers/unpay': [MANAGE, (c, b) => {
+      const p = exists('customer_payments', b.id);
+      if (c.user.role !== 'owner' && p.branch_id !== c.user.branch_id) fail('forbidden', 403);
+      if (p.voided) fail('already_voided');
+      run('UPDATE customer_payments SET voided=1 WHERE id=?', p.id); restate(p.shift_id);
       return { ok: true };
+    }],
+
+    // ---- coupons ----
+    'GET /api/coupon': [ALL, c => couponFor(c.query.get('code'))],
+    'GET /api/coupons': [OWNER, () => all("SELECT c.*, (SELECT COUNT(*) FROM orders WHERE coupon_id=c.id AND status='paid') AS uses, (SELECT COALESCE(SUM(discount),0) FROM orders WHERE coupon_id=c.id AND status='paid') AS given FROM coupons c ORDER BY c.active DESC, c.id DESC")],
+    'POST /api/coupons': [OWNER, (c, b) => {
+      const code = text(b.code, 30).toUpperCase(), kind = oneOf(b.kind, ['percent', 'amount', 'bogo']), from_day = b.from_day ? date(b.from_day) : '', to_day = b.to_day ? date(b.to_day) : '', same = get('SELECT id FROM coupons WHERE code=?', code);
+      if (same && same.id !== b.id) fail('code_taken');
+      if (from_day && to_day && from_day > to_day) fail('invalid_date');
+      return save('coupons', b.id, { code, kind, value: kind === 'bogo' ? 0 : int(b.value, 1, kind === 'percent' ? 100 : undefined), category_id: b.category_id ? exists('categories', b.category_id).id : null, min_total: int(b.min_total ?? 0), from_day, to_day, max_uses: b.max_uses == null ? null : int(b.max_uses, 1), active: flag(b.active) });
     }],
 
     // ---- day open and close ----
@@ -418,6 +530,7 @@ export function createApp({ file = ':memory:', secure = false, setupCode = rando
       return {
         accounts, awaiting: awaiting(),
         drawers: all('SELECT id FROM branches').reduce((sum, b) => { const s = openShift(b.id); return sum + (s ? shiftTotals(s).expected : lastLeft(b.id) ?? 0); }, 0),
+        customers: all('SELECT * FROM customers').reduce((a, x) => a + owes(x), 0),
         stock: Math.round(get('SELECT COALESCE(SUM(qty*avg_cost),0) AS v FROM stock WHERE qty>0').v),
         payable: get(`SELECT (SELECT COALESCE(SUM(opening),0) FROM suppliers)-(SELECT COALESCE(SUM(amount),0) FROM supplier_payments)
           +(SELECT COALESCE(SUM(p.total-(SELECT COALESCE(SUM(amount),0) FROM payments WHERE purchase_id=p.id)),0) FROM purchases p WHERE voided=0) AS v`).v
@@ -511,7 +624,7 @@ export function createApp({ file = ':memory:', secure = false, setupCode = rando
       const f = branchFilter(c), [from, to] = range(c);
       return all(`SELECT p.*, s.name AS supplier, (SELECT COALESCE(SUM(amount),0) FROM payments WHERE purchase_id=p.id) AS paid
         FROM purchases p JOIN suppliers s ON s.id=p.supplier_id WHERE ${f.sql} AND (day BETWEEN ? AND ? OR (voided=0 AND p.total>(SELECT COALESCE(SUM(amount),0) FROM payments WHERE purchase_id=p.id))) ORDER BY day DESC, p.id DESC`, ...f.args, from, to)
-        .map(p => ({ ...p, items: all('SELECT pi.*, i.name_en, i.name_ar, i.unit FROM purchase_items pi JOIN ingredients i ON i.id=pi.ingredient_id WHERE purchase_id=?', p.id) }));
+        .map(p => ({ ...p, items: all('SELECT pi.rowid AS line, pi.*, i.name_en, i.name_ar, i.unit FROM purchase_items pi JOIN ingredients i ON i.id=pi.ingredient_id WHERE purchase_id=?', p.id) }));
     }],
     'POST /api/purchases': [MANAGE, (c, b) => {
       const branch = activeBranch(c, b.branch_id), day = pastDay(b.day);
@@ -543,6 +656,23 @@ export function createApp({ file = ':memory:', secure = false, setupCode = rando
       for (const x of all('SELECT DISTINCT shift_id AS s FROM payments WHERE purchase_id=?', p.id)) restate(x.s);
       return { ok: true };
     }],
+    // Goods sent back to the supplier: the invoice shrinks, and money already paid for them comes back.
+    'POST /api/purchases/return': [MANAGE, (c, b) => {
+      const p = owned(c, 'purchases', b.id), items = all('SELECT rowid AS line, * FROM purchase_items WHERE purchase_id=?', p.id), note = text(b.note, 200), asked = new Map(list(b.items).map(x => [x.line, x.qty]));
+      if (p.voided) fail('already_voided');
+      const take = items.map(i => { const back = real(asked.get(i.line) ?? 0, 0, i.qty); return { ...i, back, value: Math.round(i.cost * back / i.qty) }; }).filter(i => i.back > 0), amount = take.reduce((a, i) => a + i.value, 0);
+      if (!take.length) fail('invalid_list');
+      const id = insert('INSERT INTO purchase_returns(purchase_id,day,amount,note,user_id) VALUES(?,?,?,?,?)', p.id, today(), amount, note, c.user.id);
+      for (const i of take) run('INSERT INTO purchase_return_items VALUES(?,?,?,?)', id, i.ingredient_id, i.back, i.value);
+      for (const i of take) {
+        move(c, p.branch_id, i.ingredient_id, 'sent_back', -i.back, { value: -i.value, ref: p.id });
+        if (i.back === i.qty) run('DELETE FROM purchase_items WHERE rowid=?', i.line); else run('UPDATE purchase_items SET qty=?, cost=? WHERE rowid=?', Math.round((i.qty - i.back) * 1000) / 1000, i.cost - i.value, i.line);
+      }
+      run('UPDATE purchases SET total=total-? WHERE id=?', amount, p.id);
+      const extra = get('SELECT COALESCE(SUM(amount),0) AS v FROM payments WHERE purchase_id=?', p.id).v - (p.total - amount);
+      if (extra > 0) { const by = paidFrom(c, b, p.branch_id, today()); run('INSERT INTO payments(at,purchase_id,amount,day,user_id,shift_id,account_id) VALUES(?,?,?,?,?,?,?)', new Date().toISOString(), p.id, -extra, today(), c.user.id, by.shift, by.account); }
+      return { ok: true, back: Math.max(0, extra) };
+    }],
     'GET /api/expenses': [MANAGE, c => {
       const f = branchFilter(c);
       return all(`SELECT e.*, u.name AS user FROM expenses e JOIN users u ON u.id=e.user_id WHERE ${f.sql.replace('branch_id', 'e.branch_id')} AND day BETWEEN ? AND ? ORDER BY day DESC, e.id DESC`, ...f.args, ...range(c));
@@ -561,6 +691,7 @@ export function createApp({ file = ':memory:', secure = false, setupCode = rando
         COALESCE(SUM(discount) FILTER(WHERE status='paid'),0) AS discounts, COUNT(*) FILTER(WHERE status='paid') AS orders,
         COALESCE(SUM(total) FILTER(WHERE status='refunded'),0) AS refunds, COALESCE(SUM(cogs),0) AS cogs,
         COALESCE(SUM(app_fee) FILTER(WHERE status='paid'),0) AS app_fees, COALESCE(SUM(uncosted) FILTER(WHERE status='paid'),0) AS uncosted FROM orders WHERE ${w}`, ...a);
+      t.refunds += get(`SELECT COALESCE(SUM(amount),0) AS v FROM returns WHERE whole=0 AND order_id IN (SELECT id FROM orders WHERE ${w})`, ...a).v;
       const expenses = all(`SELECT category, SUM(amount) AS total FROM expenses WHERE ${w} AND voided=0 GROUP BY category ORDER BY total DESC`, ...a);
       const losses = Math.round(-get(`SELECT COALESCE(SUM(value),0) AS v FROM stock_moves WHERE ${w} AND kind IN ('waste','count')`, ...a).v);
       const prep = Math.round(-get(`SELECT COALESCE(SUM(value),0) AS v FROM stock_moves WHERE ${w} AND kind='prep'`, ...a).v);
@@ -660,7 +791,7 @@ export function createApp({ file = ':memory:', secure = false, setupCode = rando
   }
 
   const TYPES = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml' };
-  const FILES = new Set(['index.html', 'app.js', 'i18n.js', 'style.css', 'icon.svg']);
+  const FILES = new Set(['index.html', 'app.js', 'offers.js', 'i18n.js', 'style.css', 'icon.svg']);
   const server = http.createServer(async (req, res) => {
     try {
       res.setHeader('x-content-type-options', 'nosniff');

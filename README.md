@@ -43,10 +43,12 @@ For branches to connect over the internet, run it on one server behind an HTTPS 
 | | Cashier | Branch manager | Owner |
 |---|---|---|---|
 | Open and close the day, sell, record preparation, see orders | Own branch | Own branch | All |
-| Discounts, refunds, stock, purchases, expenses, reports | – | Own branch | All |
+| Add and find customers, use a coupon | Yes | Yes | Yes |
+| Customer list, statements and payments | – | All customers | All |
+| Discounts, refunds, returns to suppliers, stock, purchases, expenses, reports | – | Own branch | All |
 | Ask to buy, receive approved orders | – | Own branch | All |
 | Safe balance, move money from the safe to a bank | – | Own branch | All |
-| Approve purchase orders, bank accounts, starting balances, counts, money arrived, transfer stock, menu, staff, branches, settings | – | – | Yes |
+| Approve purchase orders, bank accounts, starting balances, counts, money arrived, transfer stock, menu, coupons, customer credit limits, staff, branches, settings | – | – | Yes |
 
 ## How the numbers work
 
@@ -69,6 +71,11 @@ For branches to connect over the internet, run it on one server behind an HTTPS 
 - Sales brought from Easacc count in sales, invoices, days and branches. They came without costs, so they are not in profit.
 - Stock with a negative average price in Easacc is brought in at zero cost by the copy, or at the usual price of the other branches by the sheet, and is listed for review.
 - App commission is worked out on the invoice total without the delivery fee.
+- A refund can take back some of the drinks. The customer gets what they paid for them after the discount, and the app commission goes down with the invoice.
+- Sending goods back to a supplier lowers that purchase and the stock. If more was paid than the new total, the difference returns to the safe, bank or drawer you choose.
+- Customers are shared by all branches, one record per phone number. The cashier finds them by part of the name or phone and never sees the whole list.
+- A sale on account needs a customer with a credit limit set by the owner. It counts as a sale that day; the money enters a safe, bank or drawer when the payment is recorded.
+- One coupon per order. "Buy one, get one" pairs drinks from the dearest down and gives the cheaper of each pair free; toppings are always paid. A fully refunded order gives its coupon use back.
 - A refund removes the sale from the day it was sold. If the drinks were already made, their ingredients stay as a cost.
 - The sugar and ice choices are saved with the order but do not change the recipe quantities.
 
