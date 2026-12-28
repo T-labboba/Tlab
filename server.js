@@ -1,5 +1,9 @@
 import http from 'node:http';
+import { createWriteStream, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
+import { DatabaseSync } from 'node:sqlite';
+import { tmpdir } from 'node:os';
+import { pipeline } from 'node:stream/promises';
 import { randomBytes, scryptSync, timingSafeEqual, createHash } from 'node:crypto';
 import { extname, join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -36,7 +40,7 @@ const verify = (pw, stored) => {
   const [s, h] = stored.split(':');
   return timingSafeEqual(scryptSync(pw, Buffer.from(s, 'hex'), 32), Buffer.from(h, 'hex'));
 };
-const password = v => (typeof v === 'string' && v.length >= 8 && v.length <= 200 ? v : fail('weak_password'));
+const password = v => (typeof v === 'string' && v.length >= 8 && v.length <= 200 && /\D/.test(v) ? v : fail('weak_password'));
 const digest = t => createHash('sha256').update(t).digest('hex');
 
 export function createApp({ file = ':memory:', secure = false, setupCode = randomBytes(4).toString('hex') } = {}) {
@@ -216,8 +220,7 @@ export function createApp({ file = ':memory:', secure = false, setupCode = rando
     'GET /api/status': [null, () => ({ setup: needsSetup(), shop_name: settings().shop_name })],
     'POST /api/setup': [null, (c, b) => {
       if (!needsSetup()) fail('already_set_up', 403);
-      throttle(c, 'setup');
-      if (typeof b.code !== 'string' || digest(b.code.trim()) !== digest(setupCode)) fail('wrong_setup_code', 403);
+      checkCode(c, b.code);
       let copy = null;
       if (b.copy) try { copy = parseCopy(b.copy); } catch { fail('import_unreadable'); }
       if (!copy) insert('INSERT INTO branches(name_en,name_ar) VALUES(?,?)', text(b.branch_en), text(b.branch_ar));
@@ -245,6 +248,7 @@ export function createApp({ file = ':memory:', secure = false, setupCode = rando
       run('DELETE FROM sessions WHERE user_id=? AND token<>?', c.user.id, c.token);
       return { ok: true };
     }],
+    'GET /api/backup': [OWNER, () => backup()],
     'GET /api/bootstrap': [ALL, c => {
       const staff = c.user.role !== 'cashier';
       const recipes = staff ? Map.groupBy(all('SELECT * FROM recipes'), r => r.size_id) : new Map();
@@ -847,14 +851,67 @@ export function createApp({ file = ':memory:', secure = false, setupCode = rando
     }]
   };
 
-  // At most 10 tries per 15 minutes for each address and account.
+  // At most 10 tries per 15 minutes for each address and account, and 50 for an account from all addresses: behind a proxy the address can be faked.
   function throttle(c, name) {
-    const key = c.ip + '|' + name, now = Date.now();
+    count('*|' + name, 50);
+    return count(c.ip + '|' + name, 10);
+  }
+  function count(key, most) {
+    const now = Date.now();
     if (attempts.size > 5000) for (const [k, v] of attempts) if (v.until < now) attempts.delete(k);
     let a = attempts.get(key);
     if (!a || a.until < now) attempts.set(key, a = { n: 0, until: now + 15 * 60e3 });
-    if (++a.n > 10) fail('too_many_attempts', 429);
+    if (++a.n > most) fail('too_many_attempts', 429);
     return key;
+  }
+
+  function checkCode(c, code) {
+    throttle(c, 'setup');
+    if (typeof code !== 'string' || digest(code.trim()) !== digest(setupCode)) fail('wrong_setup_code', 403);
+  }
+
+  // ---- backup: the whole database in one file, without sign-ins ----
+  function backup() {
+    const dir = mkdtempSync(join(tmpdir(), 'tlab-')), path = join(dir, 'b.db');
+    try {
+      run('VACUUM INTO ?', path);
+      const d = new DatabaseSync(path);
+      try { d.exec('DELETE FROM sessions; VACUUM'); } finally { d.close(); }
+      return readFileSync(path);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  }
+  // Fills a new, empty system from a backup, which may come from an older version.
+  async function restore(req, c) {
+    if (!needsSetup()) fail('already_set_up', 403);
+    checkCode(c, req.headers['x-setup-code']);
+    if (req.headers['content-type'] !== 'application/octet-stream') fail('json_required', 415);
+    const dir = mkdtempSync(join(tmpdir(), 'tlab-')), path = join(dir, 'r.db');
+    let from;
+    try {
+      let n = 0;
+      await pipeline(req, async function* (parts) { for await (const p of parts) { if ((n += p.length) > 300e6) fail('too_large', 413); yield p; } }, createWriteStream(path));
+      try {
+        const raw = new DatabaseSync(path);
+        try { if (raw.prepare('PRAGMA integrity_check').get().integrity_check !== 'ok' || !raw.prepare("SELECT 1 FROM users WHERE role='owner' AND active=1").get()) throw new Error('not a shop'); } finally { raw.close(); }
+        from = openDb(path);
+      } catch { fail('backup_unreadable'); }
+      const read = type => all('SELECT name, sql FROM sqlite_master WHERE type=?', type).filter(x => !x.name.startsWith('sqlite_'));
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        if (!needsSetup()) fail('already_set_up', 403);
+        db.exec('PRAGMA defer_foreign_keys=ON');
+        const triggers = read('trigger'), tables = read('table').map(x => x.name);
+        for (const x of triggers) db.exec(`DROP TRIGGER ${x.name}`);
+        for (const x of tables) db.exec(`DELETE FROM ${x}`);
+        for (const x of tables.filter(y => y !== 'sessions')) {
+          const cols = all(`PRAGMA table_info(${x})`).map(y => y.name), put = db.prepare(`INSERT INTO ${x}(${cols}) VALUES(${cols.map(() => '?')})`);
+          for (const r of from.prepare(`SELECT ${cols} FROM ${x}`).iterate()) put.run(...cols.map(y => r[y]));
+        }
+        for (const x of triggers) db.exec(x.sql);
+        db.exec('COMMIT');
+      } catch (e) { db.exec('ROLLBACK'); throw e; }
+      return { ok: true };
+    } finally { from?.close(); rmSync(dir, { recursive: true, force: true }); }
   }
 
   async function body(req, max) {
@@ -866,9 +923,11 @@ export function createApp({ file = ':memory:', secure = false, setupCode = rando
   }
 
   async function api(req, res, url) {
-    const c = { query: url.searchParams, ip: req.socket.remoteAddress };
+    const send = (code, data, extra) => res.writeHead(code, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', ...extra }).end(Buffer.isBuffer(data) ? data : JSON.stringify(data));
+    const c = { query: url.searchParams, ip: String((secure && req.headers['x-forwarded-for']) || req.socket.remoteAddress).slice(0, 200) };
     let status = 200, out;
     try {
+      if (req.method === 'POST' && url.pathname === '/api/restore') return send(200, await restore(req, c));
       const route = routes[`${req.method} ${url.pathname}`] || fail('not_found', 404);
       const b = req.method === 'POST' ? await body(req, ['/api/setup', '/api/import-sheet'].includes(url.pathname) ? 3e6 : 200_000) : null;
       const raw = /(?:^|;\s*)sid=([\w-]+)/.exec(req.headers.cookie || '')?.[1];
@@ -888,9 +947,7 @@ export function createApp({ file = ':memory:', secure = false, setupCode = rando
       status = e instanceof ApiError ? e.status : 500;
       out = { error: e instanceof ApiError ? e.message : 'server_error' };
     }
-    const h = { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' };
-    if (c.cookie && status === 200) h['set-cookie'] = c.cookie;
-    res.writeHead(status, h).end(JSON.stringify(out));
+    send(status, out, Buffer.isBuffer(out) ? { 'content-type': 'application/octet-stream', 'content-disposition': `attachment; filename="tlab-${today()}.db"` } : c.cookie && status === 200 ? { 'set-cookie': c.cookie } : {});
   }
 
   const TYPES = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml' };
@@ -900,6 +957,7 @@ export function createApp({ file = ':memory:', secure = false, setupCode = rando
       res.setHeader('x-content-type-options', 'nosniff');
       res.setHeader('referrer-policy', 'same-origin');
       res.setHeader('content-security-policy', "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'");
+      if (secure) res.setHeader('strict-transport-security', 'max-age=31536000');
       const url = new URL(req.url, 'http://x');
       if (url.pathname.startsWith('/api/')) return await api(req, res, url);
       const name = url.pathname === '/' ? 'index.html' : url.pathname.slice(1);
@@ -911,8 +969,37 @@ export function createApp({ file = ':memory:', secure = false, setupCode = rando
   return { server, db, setupCode, needsSetup };
 }
 
+// One copy a day beside the database; the last 14 are kept.
+export function dailyBackup(file, day = new Date().toISOString().slice(0, 10)) {
+  const dir = join(dirname(file), 'backups'), path = join(dir, `tlab-${day}.db`);
+  if (!existsSync(file) || existsSync(path)) return;
+  const d = new DatabaseSync(file);
+  try {
+    d.exec('PRAGMA busy_timeout=5000');
+    if (!d.prepare('SELECT 1 FROM users LIMIT 1').get()) return;
+    mkdirSync(dir, { recursive: true });
+    rmSync(path + '.part', { force: true });
+    d.prepare('VACUUM INTO ?').run(path + '.part');
+    renameSync(path + '.part', path);
+    for (const x of readdirSync(dir).filter(y => /^tlab-\d{4}-\d\d-\d\d\.db$/.test(y)).sort().slice(0, -14)) rmSync(join(dir, x));
+  } finally { d.close(); }
+}
+
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
-  const app = createApp({ file: process.env.DB_FILE || join(HERE, 'data', 'tlab.db'), secure: process.env.HTTPS === '1' });
+  const file = process.env.DB_FILE || join(HERE, 'data', 'tlab.db');
+  const copy = () => { try { dailyBackup(file); } catch (e) { console.error('The daily backup failed:', e.message); } };
+  copy(); // before a new version changes anything
+  setInterval(copy, 3600e3).unref();
+  const app = createApp({ file, secure: process.env.HTTPS === '1', ...(process.env.SETUP_CODE && { setupCode: process.env.SETUP_CODE.trim() }) });
+  // Finish what is running, then put everything in the one database file.
+  let closing = false;
+  const stop = () => {
+    if (closing) return;
+    closing = true;
+    const end = () => { app.db.close(); process.exit(0); };
+    app.server.close(end); app.server.closeIdleConnections(); setTimeout(end, 3000);
+  };
+  for (const s of ['SIGTERM', 'SIGINT']) process.on(s, stop);
   const port = Number(process.env.PORT || 3000), host = process.env.HOST || '127.0.0.1';
   app.server.listen(port, host, () => {
     console.log(`T-Lab is running at http://${host}:${port}`);

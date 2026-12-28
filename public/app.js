@@ -124,13 +124,15 @@ async function gate() {
   const user = { k: 'username', label: t('username'), dir: 'ltr', auto: 'username' };
   const fields = st.setup
     ? [{ k: 'code', label: t('setup_code'), hint: t('setup_code_hint'), dir: 'ltr' }, { k: 'name', label: t('your_name') }, user, { k: 'password', type: 'password', label: t('password'), hint: t('password_hint'), auto: 'new-password' },
-      { k: 'branch_en', label: t('first_branch_en'), dir: 'ltr' }, { k: 'branch_ar', label: t('first_branch_ar'), dir: 'rtl' }, { k: 'start', type: 'select', label: t('start_with'), options: ['copy', 'sample', 'empty'].map(x => [x, t('start_' + x)]) }]
+      { k: 'branch_en', label: t('first_branch_en'), dir: 'ltr' }, { k: 'branch_ar', label: t('first_branch_ar'), dir: 'rtl' }, { k: 'start', type: 'select', label: t('start_with'), options: ['copy', 'backup', 'sample', 'empty'].map(x => [x, t('start_' + x)]) }]
     : [user, { k: 'password', type: 'password', any: true, label: t('password'), auto: 'current-password' }];
-  const errors = h('div'), fileBox = fileField(t('copy_file'), t('copy_hint'), '.html,text/html', true), sheetBox = sheetField(false);
+  const errors = h('div'), fileBox = fileField(t('copy_file'), t('copy_hint'), '.html,text/html', true), sheetBox = sheetField(false), backupBox = fileField(t('backup_file'), t('backup_file_hint'), '.db', true);
   const sync = form => { // only the inputs for the chosen start are shown and required
-    const copy = form.elements.start.value === 'copy';
+    const copy = form.elements.start.value === 'copy', old = form.elements.start.value === 'backup';
+    backupBox.hidden = backupBox.input.disabled = !old;
+    for (const k of ['name', 'username', 'password']) { const e = form.elements[k]; e.disabled = e.closest('label').hidden = old; }
     for (const x of [fileBox, sheetBox]) x.hidden = x.input.disabled = !copy;
-    for (const k of ['branch_en', 'branch_ar']) { const e = form.elements[k]; e.disabled = e.closest('label').hidden = copy; }
+    for (const k of ['branch_en', 'branch_ar']) { const e = form.elements[k]; e.disabled = e.closest('label').hidden = copy || old; }
   };
   root.replaceChildren(h('div', { class: 'gate' }, h('form', {
     onchange: e => st.setup && sync(e.currentTarget),
@@ -138,6 +140,12 @@ async function gate() {
       e.preventDefault(); const b = e.target.querySelector('.primary'); b.disabled = true; errors.replaceChildren();
       try {
         const v = values(e.target, fields);
+        if (v.start === 'backup') {
+          let r;
+          try { r = await fetch('/api/restore', { method: 'POST', headers: { 'content-type': 'application/octet-stream', 'x-setup-code': encodeURI(v.code.trim()) }, body: backupBox.input.files[0] }); } catch { throw new Error('network'); }
+          if (!r.ok) throw new Error((await r.json().catch(() => ({ error: 'other' }))).error);
+          await gate(); return toast(t('restored'));
+        }
         if (st.setup) { v.sample = v.start === 'sample'; if (v.start === 'copy') v.copy = await fileBox.input.files[0].text(); }
         const sheet = !fileBox.hidden && st.setup && sheetBox.input.files[0] && await base64(sheetBox.input.files[0]);
         const r = await api(st.setup ? 'setup' : 'login', v);
@@ -147,7 +155,7 @@ async function gate() {
         if (r.imported) importedDialog(r.imported, more, failed);
       } catch (x) { errors.replaceChildren(errorBox(x)); b.disabled = false; }
     }
-  }, h('div', { class: 'brand' }, h('span', { class: 'row' }, h('img', { src: 'icon.svg', alt: '' }), st.shop_name), langButton()), h('h1', null, t(st.setup ? 'setup_title' : 'sign_in')), fields.map(field), st.setup && [fileBox, sheetBox], errors, h('button', { class: 'primary' }, t(st.setup ? 'create_shop' : 'sign_in')))));
+  }, h('div', { class: 'brand' }, h('span', { class: 'row' }, h('img', { src: 'icon.svg', alt: '' }), st.shop_name), langButton()), h('h1', null, t(st.setup ? 'setup_title' : 'sign_in')), fields.map(field), st.setup && [fileBox, sheetBox, backupBox], errors, h('button', { class: 'primary' }, t(st.setup ? 'create_shop' : 'sign_in')))));
   if (st.setup) sync(root.querySelector('form'));
 }
 const names = (title, list) => list.length > 0 && h('details', null, h('summary', null, `${title} (${n(list.length)})`), h('ul', null, list.map(x => h('li', { dir: 'auto' }, x))));
@@ -811,6 +819,7 @@ async function settingsView() {
   const staff = u => formDialog(t('staff'), [{ k: 'name', label: t('name'), value: u?.name }, { k: 'username', label: t('username'), value: u?.username, dir: 'ltr' }, { k: 'role', type: 'select', label: t('role'), options: ['cashier', 'manager', 'owner'].map(r => [r, t(r)]), value: u?.role }, { k: 'branch_id', type: 'select', num: true, label: t('branch'), options: S.branches.map(b => [b.id, nm(b)]), value: u?.branch_id }, { k: 'password', type: 'password', label: t(u ? 'new_password_optional' : 'password'), hint: t('password_hint'), optional: !!u, auto: 'new-password' }, activeField(u)], async v => { await api('users', { id: u?.id, ...v }); await saved(); }, { after: d => { const role = d.querySelector('[name=role]'), show = () => { d.querySelector('[name=branch_id]').closest('label').hidden = role.value === 'owner'; }; role.addEventListener('change', show); show(); } });
   return [card(t('shop'), btn(t('edit'), () => formDialog(t('shop'), shop, async v => { await api('settings', v); await saved(); })), h('table', null, h('tbody', null, shop.map(f => h('tr', null, h('td', null, f.label), h('td', null, h('bdi', null, f.value || '—'))))))),
     card(t('branches'), btn(t('add'), () => br()), table([t('name'), t('status'), { end: t('action') }], S.branches.map(b => [[nm(b), b.warehouse ? h('small', { class: 'sub' }, t('warehouse')) : null], activeTag(b), btn(t('edit'), () => br(b), 'small')]), '')),
+    card(t('backup'), h('a', { class: 'button', href: '/api/backup', download: '' }, t('backup_get')), h('p', { class: 'hint' }, t('backup_hint'))),
     card(t('sheet_title'), btn(t('choose_file'), () => { const f = sheetField(true); dialog(t('sheet_title'), [f, h('p', { class: 'hint' }, t('sheet_again'))], { action: t('load_file'), submit: async () => { const r = await api('import-sheet', { sheet: await base64(f.input.files[0]) }); await saved(); dialog(t('saved'), sheetSummary(r), { cancel: t('close') }); } }); }), h('p', { class: 'hint' }, t('sheet_hint'))),
     card(t('apps'), btn(t('add'), () => app()), table([t('name'), { end: t('app_percent') }, { end: t('app_fixed') }, t('status'), { end: t('action') }], S.apps.map(x => [x.name, n(x.percent, 2) + '%', money(x.fixed), activeTag(x), btn(t('edit'), () => app(x), 'small')]), t('no_apps'))),
     card(t('staff'), btn(t('add'), () => staff()), table([t('name'), t('username'), t('role'), t('branch'), t('status'), { end: t('action') }], users.map(u => [u.name, h('bdi', null, u.username), t(u.role), u.branch_id ? nm(find(S.branches, u.branch_id)) : t('all_branches'), activeTag(u), btn(t('edit'), () => staff(u), 'small')]), ''))];

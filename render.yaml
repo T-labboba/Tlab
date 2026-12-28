@@ -1,0 +1,26 @@
+# Runs the shop on render.com: one server, HTTPS, and a disk that keeps the data.
+services:
+  - type: web
+    name: tlab
+    runtime: node
+    plan: starter # a disk needs a paid plan
+    region: frankfurt
+    autoDeployTrigger: "off" # an update restarts the shop, so the owner starts it by hand after closing
+    buildCommand: node --version
+    startCommand: node --disable-warning=ExperimentalWarning server.js
+    healthCheckPath: /api/status
+    disk:
+      name: data
+      mountPath: /var/data
+      sizeGB: 1
+    envVars:
+      - key: NODE_VERSION
+        value: "22"
+      - key: HOST
+        value: 0.0.0.0
+      - key: HTTPS
+        value: "1"
+      - key: DB_FILE
+        value: /var/data/tlab.db
+      - key: SETUP_CODE # typed once, to create the owner account or bring a backup
+        generateValue: true

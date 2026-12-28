@@ -31,12 +31,23 @@ Never add a real copy file or sheet to this repository.
 |---|---|
 | `PORT` | Port, default `3000` |
 | `HOST` | Default `127.0.0.1` (this computer only). `0.0.0.0` accepts other devices |
-| `HTTPS=1` | Set when the site is served over HTTPS, so sign-in cookies are sent only over HTTPS |
+| `HTTPS=1` | Set when the site is behind an HTTPS web server: sign-in cookies are sent only over HTTPS and visitor addresses are read from `X-Forwarded-For` |
 | `DB_FILE` | Database file, default `data/tlab.db` |
+| `SETUP_CODE` | The setup code. Without it a new one is made at each start |
 
-For branches to connect over the internet, run it on one server behind an HTTPS web server. Do not expose the plain HTTP port to the internet.
+## Run it online
 
-**Backups:** all data is in `data/`. Stop the app and copy the whole folder. It is never committed to git.
+One server that every branch opens in a browser. `render.yaml` describes it for [Render](https://render.com): HTTPS, a disk for the data and a daily copy. It needs a paid plan, because the free one has no disk.
+
+[Deploy to Render](https://render.com/deploy?repo=https://github.com/T-labboba/Tlab)
+
+1. After it is deployed, open the service's **Environment** page and copy the value of `SETUP_CODE`.
+2. Open the site, enter the code, and choose how to start. To move from a computer, first download a backup there (Settings, Backup) and choose **A backup of this system**.
+3. Updates do not install themselves, because they restart the shop for a moment. After closing time press **Manual Deploy**.
+
+On another host, run it behind an HTTPS web server that sets `X-Forwarded-For`, with `HTTPS=1`. Do not expose the plain HTTP port to the internet. Run one copy only: the data is one file.
+
+**Backups:** the owner downloads one file with everything from Settings. The server also saves a copy every day in `backups/` beside the database and keeps 14. Backups hold customer and staff data, so keep them private. `data/` is never committed to git.
 
 ## Who can do what
 

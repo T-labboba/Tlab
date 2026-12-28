@@ -1,11 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
-import { readFileSync, mkdtempSync, rmSync } from 'node:fs';
+import { readFileSync, readdirSync, writeFileSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { deflateRawSync } from 'node:zlib';
-import { createApp } from '../server.js';
+import { createApp, dailyBackup } from '../server.js';
 import { openDb } from '../db.js';
 
 // Made-up numbers in the same layout as an Easacc copy.
@@ -656,6 +656,56 @@ test('kitchen: orders wait, start, finish and come back, without prices', async 
   k = await get(); assert.deepEqual([k.orders.map(o => o.id), k.done.length], [[late.id], 0]);
   assert.equal((await s.owner('kitchen?branch=2')).orders.length, 1);
   assert.equal((await report(s)).sales, sales + late.total);
+});
+
+test('backup: only the owner gets it, and a new server is filled from it once', async t => {
+  const s = await shop(), fresh = createApp({ setupCode: 'new+code/=' }); t.after(s.stop);
+  await new Promise(r => fresh.server.listen(0, '127.0.0.1', r)); t.after(() => { fresh.server.closeAllConnections(); fresh.server.close(); });
+  await s.cashier('orders', sale(s)); await s.owner('customers', { name: 'C', phone: '01000000000' });
+  const login = async (base, username) => (await fetch(base + '/api/login', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ username, password: 'password1' }) })).headers.get('set-cookie').split(';')[0];
+  const get = async who => fetch(s.base + '/api/backup', { headers: { cookie: await login(s.base, who) } });
+  assert.equal((await fetch(s.base + '/api/backup')).status, 401);
+  for (const who of ['manager', 'cashier']) assert.equal((await get(who)).status, 403);
+  const r = await get('owner'), file = Buffer.from(await r.arrayBuffer());
+  assert.match(r.headers.get('content-disposition'), /tlab-\d{4}-\d\d-\d\d\.db/);
+  const base = `http://127.0.0.1:${fresh.server.address().port}`;
+  const put = async (body, code = 'new+code/=', to = base) => { const x = await fetch(to + '/api/restore', { method: 'POST', headers: { 'content-type': 'application/octet-stream', 'x-setup-code': code }, body }); return [x.status, (await x.json()).error]; };
+  assert.deepEqual(await put(file, 'bad'), [403, 'wrong_setup_code']);
+  assert.deepEqual(await put(Buffer.from('not a database, only some text')), [400, 'backup_unreadable']);
+  assert.equal(fresh.needsSetup(), true);
+  assert.deepEqual(await put(file), [200, undefined]);
+  assert.deepEqual(await put(file), [403, 'already_set_up']);
+  assert.deepEqual(await put(file, 'code', s.base), [403, 'already_set_up']);
+  const names = s.app.db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'").all().map(x => x.name);
+  for (const x of names) assert.deepEqual(fresh.db.prepare(`SELECT * FROM ${x}`).all(), x === 'sessions' ? [] : s.app.db.prepare(`SELECT * FROM ${x}`).all(), x);
+  assert.deepEqual(fresh.db.prepare('PRAGMA foreign_key_check').all(), []);
+  // It works as before: same passwords, and a new branch still gets its safe.
+  const cookie = await login(base, 'owner'), accounts = () => fresh.db.prepare('SELECT COUNT(*) AS n FROM accounts').get().n, before = accounts();
+  assert.equal((await fetch(base + '/api/branches', { method: 'POST', headers: { 'content-type': 'application/json', cookie }, body: JSON.stringify({ name_en: 'N', name_ar: 'N' }) })).status, 200);
+  assert.equal(accounts(), before + 1);
+});
+
+test('daily backup: one a day, the last 14 kept', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'tlab-')), file = join(dir, 'a.db'), kept = () => readdirSync(join(dir, 'backups')).sort();
+  try {
+    dailyBackup(file, '2026-01-01'); // nothing yet
+    const db = openDb(file); dailyBackup(file, '2026-01-01');
+    db.exec("INSERT INTO users(username,name,pass,role) VALUES('o','o','x','owner')");
+    for (let i = 1; i <= 16; i++) dailyBackup(file, `2026-01-${String(i).padStart(2, '0')}`);
+    writeFileSync(join(dir, 'backups', 'mine.db'), 'x');
+    assert.deepEqual([kept().length, kept()[0], kept()[1]], [15, 'mine.db', 'tlab-2026-01-03.db']);
+    const one = new DatabaseSync(join(dir, 'backups', kept()[1])); assert.equal(one.prepare('SELECT COUNT(*) AS n FROM users').get().n, 1); one.close(); db.close();
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('sign-in tries are limited per account even when the address is faked', async t => {
+  const app = createApp({ secure: true }); await new Promise(r => app.server.listen(0, '127.0.0.1', r)); t.after(() => { app.server.closeAllConnections(); app.server.close(); });
+  const base = `http://127.0.0.1:${app.server.address().port}/api/`, go = (ip, username) => fetch(base + 'login', { method: 'POST', headers: { 'content-type': 'application/json', 'x-forwarded-for': ip }, body: JSON.stringify({ username, password: 'x' }) }).then(r => r.status);
+  for (let i = 0; i < 10; i++) assert.equal(await go('1.1.1.1', 'a'), 401);
+  assert.deepEqual([await go('1.1.1.1', 'a'), await go('2.2.2.2', 'a')], [429, 401]); // someone else's tries do not block another address
+  let last; for (let i = 0; i < 45; i++) last = await go('3.3.3.' + i, 'a');
+  assert.deepEqual([last, await go('3.3.3.3', 'b')], [429, 401]);
+  assert.equal((await fetch(base + 'status')).headers.get('strict-transport-security'), 'max-age=31536000');
 });
 
 test('no label is written twice', () => {
