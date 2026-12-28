@@ -4,7 +4,7 @@ import { randomBytes, scryptSync, timingSafeEqual, createHash } from 'node:crypt
 import { extname, join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { openDb, loadSampleMenu, DEFAULTS } from './db.js';
-import { parseCopy, loadCopy } from './import.js';
+import { parseCopy, loadCopy, parseSheet, loadSheet } from './import.js';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const SESSION_MS = 12 * 3600e3;
@@ -178,7 +178,7 @@ export function createApp({ file = ':memory:', secure = false, setupCode = rando
       const used = new Map(), use = (i, q) => used.set(i, (used.get(i) || 0) + q);
       const lines = list(b.items, 1, 100).map(it => {
         const s = exists('sizes', it.size_id), p = exists('products', s.product_id), qty = int(it.qty, 1, 100);
-        if (!s.active || !p.active) fail('item_unavailable');
+        if (!s.active || !p.active || p.options === 'prep') fail('item_unavailable');
         const tops = [...new Set(list(it.toppings ?? [], 0, 20))].map(id => {
           const t = exists('toppings', id);
           if (!t.active) fail('item_unavailable');
@@ -223,6 +223,29 @@ export function createApp({ file = ':memory:', secure = false, setupCode = rando
       return { ok: true };
     }],
 
+    // ---- kitchen batches: they take ingredients when made ----
+    'GET /api/prep': [ALL, c => {
+      const f = branchFilter(c);
+      return all(`SELECT m.ref, m.branch_id, MAX(m.note) AS note, MIN(m.at) AS at, MAX(u.name) AS user, ABS(SUM(m.qty))<0.001 AS voided FROM stock_moves m JOIN users u ON u.id=m.user_id
+        WHERE m.kind='prep' AND ${f.sql.replace('branch_id', 'm.branch_id')} AND m.day=? GROUP BY m.ref, m.branch_id ORDER BY m.ref DESC`, ...f.args, today());
+    }],
+    'POST /api/prep': [ALL, (c, b) => {
+      const branch = activeBranch(c, b.branch_id), s = exists('sizes', b.size_id), p = exists('products', s.product_id), qty = int(b.qty, 1, 20);
+      const recipe = all('SELECT * FROM recipes WHERE size_id=?', s.id);
+      if (!s.active || !p.active || p.options !== 'prep' || !recipe.length) fail('item_unavailable');
+      const ref = get("SELECT COALESCE(MAX(ref),0)+1 AS n FROM stock_moves WHERE kind='prep'").n, note = `${qty} × ${p.name_en} · ${s.name_ar}`;
+      for (const r of recipe) move(c, branch, r.ingredient_id, 'prep', -r.qty * qty, { ref, note });
+      return { ok: true };
+    }],
+    'POST /api/prep/void': [MANAGE, (c, b) => {
+      const moves = all("SELECT * FROM stock_moves WHERE kind='prep' AND ref=?", int(b.ref, 1));
+      if (!moves.length) fail('not_found', 404);
+      branchFor(c, moves[0].branch_id);
+      if (moves.some(m => m.qty > 0)) fail('already_voided');
+      for (const m of moves) move(c, m.branch_id, m.ingredient_id, 'prep', -m.qty, { value: -m.value, ref: m.ref, note: m.note, day: m.day });
+      return { ok: true };
+    }],
+
     // ---- stock ----
     'GET /api/stock': [MANAGE, c => {
       const b = branchFor(c, c.query.get('branch') ? Number(c.query.get('branch')) : null);
@@ -235,6 +258,16 @@ export function createApp({ file = ':memory:', secure = false, setupCode = rando
       const branch = branchFor(c, b.branch_id), i = exists('ingredients', b.ingredient_id).id, note = text(b.note, 200, false);
       if (oneOf(b.kind, ['count', 'waste']) === 'count') move(c, branch, i, 'count', real(b.qty) - stockOf(branch, i).qty, { note });
       else move(c, branch, i, 'waste', -real(b.qty, 0.001), { note });
+      return { ok: true };
+    }],
+    // Corrects a wrong average price. It changes what the stock is worth, not the profit.
+    'POST /api/stock/cost': [OWNER, (c, b) => {
+      const i = exists('ingredients', b.ingredient_id).id, price = real(b.price, 0, 1e8), one = branchFor(c, b.branch_id);
+      for (const branch of b.everywhere === true ? all('SELECT id FROM branches').map(x => x.id) : [one]) {
+        const s = stockOf(branch, i);
+        run('INSERT INTO stock VALUES(?,?,?,?) ON CONFLICT DO UPDATE SET avg_cost=excluded.avg_cost', branch, i, s.qty, price);
+        run("INSERT INTO stock_moves(branch_id,ingredient_id,kind,qty,value,note,user_id,day,at) VALUES(?,?,'price',0,?,?,?,?,?)", branch, i, s.qty * (price - s.avg_cost), `${Math.round(s.avg_cost * 10) / 1000} ← ${price / 100}`, c.user.id, today(), new Date().toISOString());
+      }
       return { ok: true };
     }],
     'POST /api/stock/transfer': [OWNER, (c, b) => {
@@ -255,7 +288,7 @@ export function createApp({ file = ':memory:', secure = false, setupCode = rando
     'POST /api/toppings': [OWNER, (c, b) => save('toppings', b.id, { ...names(b), price: int(b.price), ingredient_id: b.ingredient_id ? exists('ingredients', b.ingredient_id).id : null, qty: real(b.qty ?? 0), active: flag(b.active), std_cost: b.std_cost == null ? null : int(b.std_cost) })],
     'POST /api/apps': [OWNER, (c, b) => save('apps', b.id, { name: text(b.name), percent: real(b.percent, 0, 100), fixed: int(b.fixed), active: flag(b.active) })],
     'POST /api/products': [OWNER, (c, b) => {
-      const { id } = save('products', b.id, { ...names(b), category_id: exists('categories', b.category_id).id, options: oneOf(b.options ?? 'full', ['full', 'sugar', 'none']), active: flag(b.active) });
+      const { id } = save('products', b.id, { ...names(b), category_id: exists('categories', b.category_id).id, options: oneOf(b.options ?? 'full', ['full', 'sugar', 'none', 'prep']), active: flag(b.active) });
       run('UPDATE sizes SET active=0 WHERE product_id=?', id);
       for (const s of list(b.sizes, 1, 10)) {
         if (s.id != null && exists('sizes', s.id).product_id !== id) fail('not_found', 404);
@@ -327,11 +360,12 @@ export function createApp({ file = ':memory:', secure = false, setupCode = rando
         COALESCE(SUM(app_fee) FILTER(WHERE status='paid'),0) AS app_fees, COALESCE(SUM(uncosted) FILTER(WHERE status='paid'),0) AS uncosted FROM orders WHERE ${w}`, ...a);
       const expenses = all(`SELECT category, SUM(amount) AS total FROM expenses WHERE ${w} AND voided=0 GROUP BY category ORDER BY total DESC`, ...a);
       const losses = Math.round(-get(`SELECT COALESCE(SUM(value),0) AS v FROM stock_moves WHERE ${w} AND kind IN ('waste','count')`, ...a).v);
+      const prep = Math.round(-get(`SELECT COALESCE(SUM(value),0) AS v FROM stock_moves WHERE ${w} AND kind='prep'`, ...a).v);
       const past = get(`SELECT COALESCE(SUM(sales),0) AS sales, COALESCE(SUM(orders),0) AS orders FROM history WHERE ${w}`, ...a);
       const brought = !f.args.length && get('SELECT (SELECT COALESCE(SUM(opening),0) FROM suppliers)-(SELECT COALESCE(SUM(amount),0) FROM supplier_payments) AS v').v || 0;
       const net = t.sales - t.tax, spent = expenses.reduce((s, e) => s + e.total, 0);
       return {
-        ...t, past, net, losses, expenses, expenses_total: spent, gross_profit: net - t.cogs, profit: net - t.cogs - t.app_fees - losses - spent,
+        ...t, past, net, prep, losses, expenses, expenses_total: spent, gross_profit: net - t.cogs - prep, profit: net - t.cogs - prep - t.app_fees - losses - spent,
         days: all(`SELECT day, SUM(total) AS total, SUM(orders) AS orders FROM (SELECT day, total, 1 AS orders FROM orders WHERE ${w} AND status='paid' UNION ALL SELECT day, sales, orders FROM history WHERE ${w}) GROUP BY day ORDER BY day`, ...a, ...a),
         products: all(`SELECT product_id, MAX(i.name_en) AS name_en, MAX(i.name_ar) AS name_ar, SUM(i.qty) AS qty, SUM(i.total) AS total FROM order_items i JOIN orders o ON o.id=i.order_id WHERE ${w} AND status='paid' GROUP BY product_id ORDER BY qty DESC LIMIT 10`, ...a),
         payments: all(`SELECT payment, SUM(total) AS total, COUNT(*) AS orders FROM orders WHERE ${w} AND status='paid' GROUP BY payment ORDER BY total DESC`, ...a),
@@ -357,6 +391,11 @@ export function createApp({ file = ':memory:', secure = false, setupCode = rando
       const r = save('users', b.id, row);
       if (b.id != null && b.id !== c.user.id && (row.pass || !active)) run('DELETE FROM sessions WHERE user_id=?', b.id);
       return r;
+    }],
+    'POST /api/import-sheet': [OWNER, (c, b) => {
+      let data;
+      try { data = parseSheet(b.sheet); } catch { fail('sheet_unreadable'); }
+      return loadSheet(db, data, c.user.id, today());
     }],
     'POST /api/settings': [OWNER, (c, b) => {
       const s = { shop_name: text(b.shop_name), currency: text(b.currency, 5), timezone: text(b.timezone, 60), tax_rate: String(real(b.tax_rate, 0, 100)), day_start_hour: String(int(b.day_start_hour, 0, 12)), receipt_note: text(b.receipt_note, 200, false),
@@ -390,7 +429,7 @@ export function createApp({ file = ':memory:', secure = false, setupCode = rando
     let status = 200, out;
     try {
       const route = routes[`${req.method} ${url.pathname}`] || fail('not_found', 404);
-      const b = req.method === 'POST' ? await body(req, url.pathname === '/api/setup' ? 3e6 : 200_000) : null;
+      const b = req.method === 'POST' ? await body(req, ['/api/setup', '/api/import-sheet'].includes(url.pathname) ? 3e6 : 200_000) : null;
       const raw = /(?:^|;\s*)sid=([\w-]+)/.exec(req.headers.cookie || '')?.[1];
       if (raw) {
         c.token = digest(raw);

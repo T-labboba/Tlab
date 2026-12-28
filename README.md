@@ -21,10 +21,11 @@ npm start
 Open http://127.0.0.1:3000 and enter the setup code shown in the window to create the owner account. You can start with:
 
 - **A copy of Easacc**: the `.html` copy file. Branches, menu, prices, costs, stock, supplier balances, delivery apps and past daily sales are read from it.
+- **A copy of Easacc with the recipes sheet** (`.xlsx`): also loads recipes, kitchen preparation items and the stock of every branch. It can be loaded later from Settings.
 - **An example menu**: its prices and recipes are placeholders.
 - **An empty shop.**
 
-Never add a real copy file to this repository.
+Never add a real copy file or sheet to this repository.
 
 | Setting | Meaning |
 |---|---|
@@ -41,7 +42,7 @@ For branches to connect over the internet, run it on one server behind an HTTPS 
 
 | | Cashier | Branch manager | Owner |
 |---|---|---|---|
-| Sell, see orders | Own branch | Own branch | All |
+| Sell, record preparation, see orders | Own branch | Own branch | All |
 | Discounts, refunds, stock, purchases, expenses, reports | – | Own branch | All |
 | Transfer stock, menu, staff, branches, settings | – | – | Yes |
 
@@ -50,10 +51,13 @@ For branches to connect over the internet, run it on one server behind an HTTPS 
 - Prices include tax. The tax rate starts at 0%; set yours under Settings.
 - A sale takes its recipe and toppings from stock. Stock may go below zero so a sale is never blocked; the item is then marked for counting.
 - Ingredient cost is a weighted average of purchases, per branch.
-- Net profit = sales after tax − ingredients used − delivery app commission − waste and count differences − expenses. Buying stock is not itself an expense, so do not also enter it under Expenses.
+- Kitchen batches (a boba pot, brewed tea, syrups) take their ingredients when they are recorded under Preparation, not when drinks are sold. Their cost counts on that day. What they make is not added to stock, so record a count for items such as syrup.
+- Loading the recipes sheet again replaces recipes, but loads stock only for branches with no stock changes yet.
+- The owner can correct a wrong average price under Stock. That changes what the stock is worth, not the profit.
+- Net profit = sales after tax − ingredients used − preparation − delivery app commission − waste and count differences − expenses. Buying stock is not itself an expense, so do not also enter it under Expenses.
 - An item without a recipe uses its fixed cost and takes nothing from stock. Sales with neither are listed in the report, because profit then looks too high.
 - Sales brought from Easacc count in sales, invoices, days and branches. They came without costs, so they are not in profit.
-- Stock with a negative average price in Easacc is brought in at zero cost, and is listed for review.
+- Stock with a negative average price in Easacc is brought in at zero cost by the copy, or at the usual price of the other branches by the sheet, and is listed for review.
 - App commission is worked out on the invoice total without the delivery fee.
 - A refund removes the sale from the day it was sold. If the drinks were already made, their ingredients stay as a cost.
 - The sugar and ice choices are saved with the order but do not change the recipe quantities.

@@ -5,4 +5,5 @@ node_modules/
 
 # Easacc copies hold real shop numbers
 *.html
+*.xlsx
 !public/index.html

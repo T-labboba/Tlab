@@ -4,6 +4,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { deflateRawSync } from 'node:zlib';
 import { createApp } from '../server.js';
 import { openDb } from '../db.js';
 
@@ -184,6 +185,69 @@ test('Easacc copy: numbers arrive whole, and sales use order type, app fee and f
   assert.equal((await call('suppliers/pay', { id: 1, amount: 12051 })).error, 'invalid_number');
   await call('suppliers/pay', { id: 1, amount: 2050 });
   assert.equal((await call('suppliers'))[0].opening, 10000);
+});
+
+// A small .xlsx in base64: a zip of stored files, with texts written inline.
+function xlsx(sheets) {
+  const esc = v => String(v).replaceAll('&', '&amp;').replaceAll('<', '&lt;'), head = [], body = []; let at = 0;
+  const files = {
+    'xl/workbook.xml': `<workbook><sheets>${Object.keys(sheets).map((n, i) => `<sheet name="${n}" sheetId="${i + 1}" r:id="r${i}"/>`).join('')}</sheets></workbook>`,
+    'xl/_rels/workbook.xml.rels': `<Relationships>${Object.keys(sheets).map((n, i) => `<Relationship Id="r${i}" Target="worksheets/s${i}.xml"/>`).join('')}</Relationships>`,
+    ...Object.fromEntries(Object.values(sheets).map((rows, i) => [`xl/worksheets/s${i}.xml`, `<sheetData>${rows.map((r, y) => `<row r="${y + 1}">${r.map((v, x) => (v === null ? '' : `<c r="${String.fromCharCode(65 + x)}${y + 1}"${typeof v === 'number' ? `><v>${v}</v>` : ` t="inlineStr"><is><t>${esc(v)}</t></is>`}</c>`)).join('')}</row>`).join('')}</sheetData>`]))
+  };
+  for (const [name, text] of Object.entries(files)) {
+    const n = Buffer.from(name), d = deflateRawSync(text), l = Buffer.alloc(30), c = Buffer.alloc(46);
+    l.writeUInt16LE(n.length, 26); c.writeUInt16LE(8, 10); c.writeUInt32LE(d.length, 20); c.writeUInt16LE(n.length, 28); c.writeUInt32LE(at, 42);
+    head.push(c, n); body.push(l, n, d); at += 30 + n.length + d.length;
+  }
+  const end = Buffer.alloc(22); end.write('PK\x05\x06', 'latin1'); end.writeUInt16LE(Object.keys(files).length, 10); end.writeUInt32LE(at, 16);
+  return Buffer.concat([...body, ...head, end]).toString('base64');
+}
+
+test('recipes sheet: recipes, preparation, branch stock and price correction', async t => {
+  const s = await shop(); t.after(s.stop);
+  const heads = ['الخامة', 'الوحدة', 'A', 'B', 'الإجمالي'], menu = s.boot.products[0], cat = s.boot.categories[0].name_en, [m] = menu.sizes, item = menu.name_en;
+  const sheet = xlsx({
+    'المقادير': [['الصنف', 'الحجم', 'الخامة', 'الكمية', 'الوحدة', 'الفئة', 'سعر الوحدة (ج.م)'], [item, m.name_en, 'Milk', 0.1, '1.5L bottle', cat, 60], [item, m.name_en, 'Milk', 50, 'Ml', cat, 0.04], [item, m.name_en, 'Cup & lid', 1, null, cat, 2], [item, m.name_en, 'Jam', 40, 'Gm', cat, 0],
+      ['Ghost', 'حجم واحد', 'Milk', 1, 'Ml', cat, 0.04], ['Extra pearls', 'حجم واحد', 'Boba', 30, 'Gm', 'Extras', 0.2], ['boba pot', 'حجم واحد', 'Boba', 500, 'Gm', 'PREPARATION', 0.2], ['cookie box', 'حجم واحد', 'Cookie', 2, 'piece', 'PREPARATION', 25]],
+    'كمية': [heads, ['Milk', 'Ml', 1000, 0, 1000], ['Cup & lid', 'cup', 10, -5, 5], ['Jam', '1L bottle', 2, 1, 3], ['Boba', 'Gm', 2000, 100, 2100], ['Cookie', 'piece', 0, 0, 0]],
+    'قيمة': [heads, ['Milk', 'Ml', 50, 0, 50], ['Cup & lid', 'cup', 20, 5, 25], ['Jam', '1L bottle', 100, 0, 100], ['Boba', 'Gm', 400, 20, 420], ['Cookie', 'piece', 0, 0, 0]]
+  });
+  assert.equal((await s.manager('import-sheet', { sheet })).error, 'forbidden');
+  for (const x of ['', 'aGVsbG8=', undefined, xlsx({ other: [['x']] })]) assert.equal((await s.owner('import-sheet', { sheet: x })).error, 'sheet_unreadable');
+  const r = await s.owner('import-sheet', { sheet });
+  assert.deepEqual([r.recipes, r.toppings, r.preps, r.loaded, r.skipped], [1, 1, 2, ['A', 'B'], [`${cat}: Ghost`]]);
+  assert.deepEqual(r.review, [`${cat}: ${item} ${m.name_en}: Jam (40 Gm)`, 'Cup & lid (cup): B -1', 'Jam (1L bottle): B 0']);
+  assert.deepEqual(await s.owner('import-sheet', { sheet }).then(x => [x.preps, x.loaded.length]), [2, 2]);
+
+  const boot = await s.owner('bootstrap'), id = n => boot.ingredients.find(i => i.name_en === n).id, pots = boot.products.filter(p => p.options === 'prep'), pot = pots[0].sizes[0].id;
+  assert.equal(pots.length, 2);
+  assert.equal((await stockOf(s, id('Cookie'))).avg_cost, 2500); // in no branch: the price in the recipes
+  assert.deepEqual(await stockOf(s, id('Milk'), 2).then(x => [x.qty, x.avg_cost]), [0, 5]); // nothing there: the other branch's price
+  assert.equal((await stockOf(s, id('Cup & lid'), 2)).avg_cost, 200);
+  const o = await s.owner('orders', sale(s, { items: [{ size_id: m.id, sugar: 50, ice: 'less', qty: 1, toppings: [1] }] }));
+  assert.equal(o.cogs, 200 * 5 + 200 + 30 * 20);
+  assert.equal((await s.owner('orders', sale(s, { items: [{ size_id: pot, sugar: 50, ice: 'less', qty: 1, toppings: [] }] }))).error, 'item_unavailable');
+
+  assert.equal((await s.cashier('prep', { branch_id: 2, size_id: pot, qty: 1 })).status, 403);
+  assert.equal((await s.cashier('prep', { branch_id: 1, size_id: m.id, qty: 1 })).error, 'item_unavailable');
+  for (let i = 0; i < 2; i++) assert.equal((await s.cashier('prep', { branch_id: 1, size_id: pot, qty: 1 })).status, 200);
+  assert.equal((await stockOf(s, id('Boba'))).qty, 2000 - 30 - 1000);
+  const rows = (await s.manager('prep')).rows;
+  assert.equal((await s.cashier('prep/void', { ref: rows[0].ref })).status, 403);
+  assert.equal((await s.manager('prep/void', { ref: rows[0].ref })).status, 200);
+  assert.equal((await s.manager('prep/void', { ref: rows[0].ref })).error, 'already_voided');
+  assert.deepEqual((await s.manager('prep')).rows.map(x => x.voided), [1, 0]);
+  const p = await report(s);
+  assert.deepEqual([p.prep, p.profit], [10000, p.net - p.cogs - 10000]);
+
+  assert.equal((await s.manager('stock/cost', { branch_id: 1, ingredient_id: id('Milk'), price: 1 })).status, 403);
+  await s.owner('stock/cost', { branch_id: 1, ingredient_id: id('Milk'), price: 8 });
+  assert.deepEqual([(await stockOf(s, id('Milk'))).avg_cost, (await stockOf(s, id('Milk'), 2)).avg_cost], [8, 5]);
+  await s.owner('stock/cost', { branch_id: 1, ingredient_id: id('Milk'), price: 9, everywhere: true });
+  assert.equal((await stockOf(s, id('Milk'), 2)).avg_cost, 9);
+  assert.equal((await report(s)).profit, p.profit);
+  assert.deepEqual((await s.owner('import-sheet', { sheet })).kept, ['A', 'B']); // real work is never overwritten
 });
 
 test('a database from the first version is upgraded without losing orders', () => {

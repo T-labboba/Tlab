@@ -105,6 +105,9 @@ const formDialog = (title, fields, submit, opts = {}) => dialog(title, h('div', 
 const nameFields = x => [{ k: 'name_en', label: t('name_en'), value: x?.name_en, dir: 'ltr' }, { k: 'name_ar', label: t('name_ar'), value: x?.name_ar, dir: 'rtl' }];
 const activeField = x => ({ k: 'active', type: 'check', label: t('active'), value: x?.active ?? 1 });
 const ingredientOptions = keep => S.ingredients.filter(i => i.active || i.id === keep).map(i => [i.id, `${nm(i)} (${t(i.unit)})`]);
+const base64 = async file => { const u = new Uint8Array(await file.arrayBuffer()); let s = ''; for (let i = 0; i < u.length; i += 8192) s += String.fromCharCode(...u.subarray(i, i + 8192)); return btoa(s); };
+const fileField = (label, hint, accept, required) => { const input = h('input', { type: 'file', accept, required }); return Object.assign(h('label', { class: 'f' }, label, input, h('span', { class: 'hint' }, hint)), { input }); };
+const sheetField = required => fileField(t('sheet_file'), t('sheet_hint'), '.xlsx', required);
 async function saved(refresh = true) { if (refresh) await load(); render(); toast(t('saved')); }
 const confirmDialog = (title, msg, action, submit) => dialog(title, h('p', null, msg), { action, submit, cancel: t('keep') });
 const oneBranch = () => branch || (S.branches.length === 1 ? S.branches[0].id : null);
@@ -121,10 +124,10 @@ async function gate() {
     ? [{ k: 'code', label: t('setup_code'), hint: t('setup_code_hint'), dir: 'ltr' }, { k: 'name', label: t('your_name') }, user, { k: 'password', type: 'password', label: t('password'), hint: t('password_hint'), auto: 'new-password' },
       { k: 'branch_en', label: t('first_branch_en'), dir: 'ltr' }, { k: 'branch_ar', label: t('first_branch_ar'), dir: 'rtl' }, { k: 'start', type: 'select', label: t('start_with'), options: ['copy', 'sample', 'empty'].map(x => [x, t('start_' + x)]) }]
     : [user, { k: 'password', type: 'password', any: true, label: t('password'), auto: 'current-password' }];
-  const errors = h('div'), file = h('input', { type: 'file', accept: '.html,text/html', required: true }), fileBox = h('label', { class: 'f' }, t('copy_file'), file, h('span', { class: 'hint' }, t('copy_hint')));
+  const errors = h('div'), fileBox = fileField(t('copy_file'), t('copy_hint'), '.html,text/html', true), sheetBox = sheetField(false);
   const sync = form => { // only the inputs for the chosen start are shown and required
     const copy = form.elements.start.value === 'copy';
-    fileBox.hidden = file.disabled = !copy;
+    for (const x of [fileBox, sheetBox]) x.hidden = x.input.disabled = !copy;
     for (const k of ['branch_en', 'branch_ar']) { const e = form.elements[k]; e.disabled = e.closest('label').hidden = copy; }
   };
   root.replaceChildren(h('div', { class: 'gate' }, h('form', {
@@ -133,23 +136,28 @@ async function gate() {
       e.preventDefault(); const b = e.target.querySelector('.primary'); b.disabled = true; errors.replaceChildren();
       try {
         const v = values(e.target, fields);
-        if (st.setup) { v.sample = v.start === 'sample'; if (v.start === 'copy') v.copy = await file.files[0].text(); }
+        if (st.setup) { v.sample = v.start === 'sample'; if (v.start === 'copy') v.copy = await fileBox.input.files[0].text(); }
+        const sheet = !fileBox.hidden && st.setup && sheetBox.input.files[0] && await base64(sheetBox.input.files[0]);
         const r = await api(st.setup ? 'setup' : 'login', v);
+        let more = null, failed = null;
+        if (sheet) try { more = await api('import-sheet', { sheet }); } catch (x) { failed = x; } // the shop exists by now; the sheet can be loaded again from Settings
         await start();
-        if (r.imported) importedDialog(r.imported);
+        if (r.imported) importedDialog(r.imported, more, failed);
       } catch (x) { errors.replaceChildren(errorBox(x)); b.disabled = false; }
     }
-  }, h('div', { class: 'brand' }, h('span', { class: 'row' }, h('img', { src: 'icon.svg', alt: '' }), st.shop_name), langButton()), h('h1', null, t(st.setup ? 'setup_title' : 'sign_in')), fields.map(field), st.setup && fileBox, errors, h('button', { class: 'primary' }, t(st.setup ? 'create_shop' : 'sign_in')))));
+  }, h('div', { class: 'brand' }, h('span', { class: 'row' }, h('img', { src: 'icon.svg', alt: '' }), st.shop_name), langButton()), h('h1', null, t(st.setup ? 'setup_title' : 'sign_in')), fields.map(field), st.setup && [fileBox, sheetBox], errors, h('button', { class: 'primary' }, t(st.setup ? 'create_shop' : 'sign_in')))));
   if (st.setup) sync(root.querySelector('form'));
 }
-function importedDialog(r) {
-  const names = (title, list) => list.length > 0 && h('details', null, h('summary', null, `${title} (${n(list.length)})`), h('ul', null, list.map(x => h('li', { dir: 'auto' }, x))));
+const names = (title, list) => list.length > 0 && h('details', null, h('summary', null, `${title} (${n(list.length)})`), h('ul', null, list.map(x => h('li', { dir: 'auto' }, x))));
+const sheetSummary = r => [h('h2', null, t('sheet_title')), table([t('items'), { end: t('qty') }], [[t('with_recipe'), n(r.recipes)], [t('toppings'), n(r.toppings)], [t('prep'), n(r.preps)], [t('stock_loaded'), n(r.loaded.length)]], ''),
+  names(t('stock_kept'), r.kept), names(t('review_sheet'), r.review), names(t('no_recipe_list'), r.no_recipe), names(t('skipped_sheet'), r.skipped)];
+function importedDialog(r, more, failed) {
   dialog(t('imported_title'), [table([t('items'), { end: t('qty') }], [[t('sales'), money(r.sales)], [t('invoices'), n(r.orders)], ...['branches', 'products', 'toppings', 'ingredients', 'suppliers', 'apps'].map(k => [t(k === 'products' ? 'drinks' : k), n(r[k])]), [t('no_cost'), n(r.no_cost)]], ''),
-    names(t('review_list'), r.review), names(t('skipped_list'), r.skipped), h('p', { class: 'hint' }, t('no_recipes'))], { cancel: t('close') });
+    names(t('review_list'), r.review), names(t('skipped_list'), r.skipped), failed && errorBox(failed), more ? sheetSummary(more) : h('p', { class: 'hint' }, t('no_recipes'))], { cancel: t('close') });
 }
 
 // ---- frame ----
-const VIEWS = { home: [homeView, 'manager'], pos: [posView, 'cashier'], orders: [ordersView, 'cashier'], stock: [stockView, 'manager'], purchases: [purchasesView, 'manager'], expenses: [expensesView, 'manager'], reports: [reportsView, 'manager'], menu: [menuView, 'owner'], settings: [settingsView, 'owner'] };
+const VIEWS = { home: [homeView, 'manager'], pos: [posView, 'cashier'], prep: [prepView, 'cashier'], orders: [ordersView, 'cashier'], stock: [stockView, 'manager'], purchases: [purchasesView, 'manager'], expenses: [expensesView, 'manager'], reports: [reportsView, 'manager'], menu: [menuView, 'owner'], settings: [settingsView, 'owner'] };
 const RANK = { cashier: 0, manager: 1, owner: 2 };
 const allowed = v => VIEWS[v] && RANK[S.user.role] >= RANK[VIEWS[v][1]];
 let view, renderId = 0;
@@ -198,7 +206,7 @@ const cartTotal = () => cart.reduce((a, l) => a + l.unit * l.qty, 0);
 const touch = () => { orderKey = null; }; // an edited order is a new order
 function posView() {
   if (!oneBranch()) return branchTiles(t('choose_branch_sell'));
-  const sold = on(S.products).filter(p => p.sizes.length && find(S.categories, p.category_id).active);
+  const sold = on(S.products).filter(p => p.options !== 'prep' && p.sizes.length && find(S.categories, p.category_id).active);
   if (!sold.length) return h('p', { class: 'empty' }, t('no_menu'));
   const cats = on(S.categories).filter(c => sold.some(p => p.category_id === c.id));
   let q = '';
@@ -298,6 +306,18 @@ function receiptDialog(o, got, fresh) {
     { cancel: t(fresh ? 'new_order' : 'close'), extra: btn(t('print'), () => print(), fresh ? 'primary' : '') });
 }
 
+// ---- kitchen batches ----
+async function prepView() {
+  const b = oneBranch(), made = on(S.products).filter(p => p.options === 'prep' && p.sizes.length);
+  if (!b) return branchTiles(t('which_prep'));
+  if (!made.length) return h('p', { class: 'empty' }, t('no_prep'));
+  const rows = await api('prep?branch=' + b);
+  const open = p => { let qty = 1; dialog(nm(p), [chips(t('size'), 'size', p.sizes.map(s => [s.id, nm(s)]), p.sizes[0].id), h('div', { class: 'row' }, h('b', null, t('batches')), stepper(() => qty, v => { qty = Math.min(20, v); }))],
+    { action: t('record_prep'), submit: async f => { await api('prep', { branch_id: b, size_id: Number(new FormData(f).get('size')), qty }); await saved(false); } }); };
+  return [h('p', { class: 'hint gap' }, t('prep_hint')), h('div', { class: 'grid gap' }, made.map(p => btn([h('b', null, nm(p)), p.sizes.length > 1 && h('small', null, p.sizes.map(x => nm(x)).join(lang === 'ar' ? '، ' : ', '))].filter(Boolean), () => open(p), 'drink'))),
+    card(t('prep_today'), null, table([t('time'), t('items'), t('by'), { end: t('action') }], rows.map(x => ({ off: x.voided, cells: [h('bdi', null, clock(x.at)), h('bdi', null, x.note), x.user, x.voided ? h('span', { class: 'tag off' }, t('cancelled')) : S.user.role !== 'cashier' && btn(t('cancel'), () => confirmDialog(t('cancel_prep'), x.note, t('cancel_prep'), async () => { await api('prep/void', { ref: x.ref }); await saved(false); }), 'small danger')] })), t('no_prep_today')))];
+}
+
 // ---- orders ----
 let orderDay = null;
 async function ordersView(tools) {
@@ -322,7 +342,12 @@ async function stockView(tools) {
     sel.after(info); sel.addEventListener('change', show); show();
   } });
   const opts = on(S.branches).map(x => [x.id, nm(x)]);
+  const reprice = () => formDialog(t('fix_price'), [{ k: 'ingredient_id', type: 'select', num: true, label: t('ingredient'), options: ingredientOptions() }, { k: 'price', type: 'number', label: t('price_per_unit') }, ...(opts.length > 1 ? [{ k: 'everywhere', type: 'check', label: t('everywhere'), value: 0 }] : [])], async v => { await api('stock/cost', { everywhere: false, ...v, price: v.price * 100, branch_id: b }); await saved(false); }, { after: d => {
+    const sel = d.querySelector('select'), info = h('span', { class: 'hint' }), show = () => { const i = find(items, sel.value); info.replaceChildren(t('unit_cost'), ': ', h('bdi', null, `${n((i?.avg_cost || 0) / 100, 3)} / ${t(i?.unit || 'pc')}`)); };
+    sel.after(info); sel.addEventListener('change', show); show();
+  } });
   tools.append(btn(t('count_stock'), adjust('count')), btn(t('record_waste'), adjust('waste')));
+  if (S.user.role === 'owner') tools.append(btn(t('fix_price'), reprice));
   if (opts.length > 1) tools.append(btn(t('transfer'), () => formDialog(t('transfer'), [{ k: 'from', type: 'select', num: true, label: t('from'), options: opts, value: b }, { k: 'to', type: 'select', num: true, label: t('to'), options: opts, value: opts.find(o => o[0] !== b)[0] }, { k: 'ingredient_id', type: 'select', num: true, label: t('ingredient'), options: ingredientOptions() }, { k: 'qty', type: 'number', label: t('qty') }], async v => { await api('stock/transfer', v); await saved(false); })));
   const tag = i => (i.qty < 0 ? ['bad', 'negative'] : i.qty <= i.low_level ? ['warn', 'low'] : ['good', 'ok']);
   const box = h('section', { class: 'card' }, totals([[t('stock_value'), money(items.reduce((a, i) => a + Math.round(Math.max(0, i.qty) * i.avg_cost), 0))], [t('needs_attention'), n(items.filter(i => i.qty <= i.low_level).length)]]), table([t('ingredient'), t('status'), { end: t('on_hand') }, { end: t('unit_cost') }, { end: t('value') }, { end: t('low_level') }], items.filter(i => !hideZero || i.qty).map(i => [nm(i), h('span', { class: 'tag ' + tag(i)[0] }, t(tag(i)[1])), measure(i.qty, i.unit), h('bdi', { class: 'num' }, n(i.avg_cost / 100, 3)), money(Math.round(Math.max(0, i.qty) * i.avg_cost)), measure(i.low_level, i.unit)]), t('no_changes')));
@@ -404,7 +429,7 @@ function csv(r) {
   const url = URL.createObjectURL(new Blob(['\ufeff' + rows.map(x => x.map(cell).join(',')).join('\r\n')], { type: 'text/csv' }));
   h('a', { href: url, download: `tlab-${dates().join('-to-')}.csv` }).click(); setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
-const statement = r => [[t('sales'), r.sales], [t('sales_tax'), -r.tax], [t('net_sales'), r.net, 1], [t('cogs'), -r.cogs], [t('gross_profit'), r.gross_profit, 1], [t('app_fees'), -r.app_fees], [t('losses'), -r.losses], ...r.expenses.map(e => [t('x_' + e.category), -e.total]), [t('net_profit'), r.profit, 1]].map(([a, b, c]) => [a, b || 0, c]);
+const statement = r => [[t('sales'), r.sales], [t('sales_tax'), -r.tax], [t('net_sales'), r.net, 1], [t('cogs'), -r.cogs], ...(r.prep ? [[t('prep_cost'), -r.prep]] : []), [t('gross_profit'), r.gross_profit, 1], [t('app_fees'), -r.app_fees], [t('losses'), -r.losses], ...r.expenses.map(e => [t('x_' + e.category), -e.total]), [t('net_profit'), r.profit, 1]].map(([a, b, c]) => [a, b || 0, c]);
 function importedCard(rows) {
   const { day_from: a, day_to: b } = rows[0], sum = k => rows.reduce((x, r) => x + r[k], 0), cells = (name, r) => [name, money(r.sales), money(r.cash), money(r.card), money(r.credit), money(r.discount), n(r.orders), money(r.orders ? Math.round(r.sales / r.orders) : 0)];
   const all = Object.fromEntries(['sales', 'cash', 'card', 'credit', 'discount', 'orders'].map(k => [k, sum(k)]));
@@ -439,7 +464,7 @@ function productDialog(p) {
     return e;
   };
   sizes.append(...(p?.sizes.length ? p.sizes : [null]).map(sizeBox));
-  const fields = [...nameFields(p), { k: 'category_id', type: 'select', num: true, label: t('category'), options: S.categories.map(c => [c.id, nm(c)]), value: p?.category_id }, { k: 'options', type: 'select', label: t('options'), options: ['full', 'sugar', 'none'].map(x => [x, t('o_' + x)]), value: p?.options }, activeField(p)];
+  const fields = [...nameFields(p), { k: 'category_id', type: 'select', num: true, label: t('category'), options: S.categories.map(c => [c.id, nm(c)]), value: p?.category_id }, { k: 'options', type: 'select', label: t('options'), options: ['full', 'sugar', 'none', 'prep'].map(x => [x, t('o_' + x)]), value: p?.options }, activeField(p)];
   dialog(p ? nm(p) : t('drinks'), [h('div', { class: 'two' }, fields.map(field)), h('h2', null, t('sizes_prices')), sizes, h('div', null, btn(t('add_size'), () => sizes.append(sizeBox(null))))], { wide: true, action: t('save'), submit: async f => { await api('products', { id: p?.id, ...values(f, fields), sizes: [...sizes.children].map(e => e.read()) }); await saved(); } });
 }
 const catalogDialog = (path, title, fields) => x => formDialog(title, fields(x), async v => { await api(path, { id: x?.id, ...v }); await saved(); });
@@ -465,6 +490,7 @@ async function settingsView() {
   const staff = u => formDialog(t('staff'), [{ k: 'name', label: t('name'), value: u?.name }, { k: 'username', label: t('username'), value: u?.username, dir: 'ltr' }, { k: 'role', type: 'select', label: t('role'), options: ['cashier', 'manager', 'owner'].map(r => [r, t(r)]), value: u?.role }, { k: 'branch_id', type: 'select', num: true, label: t('branch'), options: S.branches.map(b => [b.id, nm(b)]), value: u?.branch_id }, { k: 'password', type: 'password', label: t(u ? 'new_password_optional' : 'password'), hint: t('password_hint'), optional: !!u, auto: 'new-password' }, activeField(u)], async v => { await api('users', { id: u?.id, ...v }); await saved(); }, { after: d => { const role = d.querySelector('[name=role]'), show = () => { d.querySelector('[name=branch_id]').closest('label').hidden = role.value === 'owner'; }; role.addEventListener('change', show); show(); } });
   return [card(t('shop'), btn(t('edit'), () => formDialog(t('shop'), shop, async v => { await api('settings', v); await saved(); })), h('table', null, h('tbody', null, shop.map(f => h('tr', null, h('td', null, f.label), h('td', null, h('bdi', null, f.value || '—'))))))),
     card(t('branches'), btn(t('add'), () => br()), table([t('name'), t('status'), { end: t('action') }], S.branches.map(b => [nm(b), activeTag(b), btn(t('edit'), () => br(b), 'small')]), '')),
+    card(t('sheet_title'), btn(t('choose_file'), () => { const f = sheetField(true); dialog(t('sheet_title'), [f, h('p', { class: 'hint' }, t('sheet_again'))], { action: t('load_file'), submit: async () => { const r = await api('import-sheet', { sheet: await base64(f.input.files[0]) }); await saved(); dialog(t('saved'), sheetSummary(r), { cancel: t('close') }); } }); }), h('p', { class: 'hint' }, t('sheet_hint'))),
     card(t('apps'), btn(t('add'), () => app()), table([t('name'), { end: t('app_percent') }, { end: t('app_fixed') }, t('status'), { end: t('action') }], S.apps.map(x => [x.name, n(x.percent, 2) + '%', money(x.fixed), activeTag(x), btn(t('edit'), () => app(x), 'small')]), t('no_apps'))),
     card(t('staff'), btn(t('add'), () => staff()), table([t('name'), t('username'), t('role'), t('branch'), t('status'), { end: t('action') }], users.map(u => [u.name, h('bdi', null, u.username), t(u.role), u.branch_id ? nm(find(S.branches, u.branch_id)) : t('all_branches'), activeTag(u), btn(t('edit'), () => staff(u), 'small')]), ''))];
 }
