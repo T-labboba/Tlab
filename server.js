@@ -20,6 +20,8 @@ class ApiError extends Error { constructor(status, code) { super(code); this.sta
 const fail = (code, status = 400) => { throw new ApiError(status, code); };
 
 // ---- input checks ----
+// Only real pictures are kept, and they are always sent back as the type their first bytes say.
+const imageType = d => (d.length > 100 && d.length <= 150_000 ? d.subarray(0, 3).equals(Buffer.from([255, 216, 255])) ? 'image/jpeg' : d.subarray(0, 8).equals(Buffer.from('89504e470d0a1a0a', 'hex')) ? 'image/png' : d.toString('latin1', 0, 4) === 'RIFF' && d.toString('latin1', 8, 12) === 'WEBP' ? 'image/webp' : null : null);
 const text = (v, max = 100, required = true) => {
   const s = typeof v === 'string' ? v.trim() : '';
   if ((required && !s) || s.length > max) fail('invalid_text');
@@ -92,6 +94,7 @@ export function createApp({ file = ':memory:', secure = false, setupCode = rando
     if (c.user.role === 'owner' && !q) return { sql: '1=1', args: [] };
     return { sql: 'branch_id=?', args: [branchFor(c, q ? Number(q) : null)] };
   };
+  const daysAgo = k => new Date(Date.parse(today()) - k * 864e5).toISOString().slice(0, 10);
   const owned = (c, table, id) => { const r = exists(table, id); branchFor(c, r.branch_id); return r; };
   const range = c => {
     const from = date(c.query.get('from')), to = date(c.query.get('to'));
@@ -258,7 +261,7 @@ export function createApp({ file = ':memory:', secure = false, setupCode = rando
         branches: all('SELECT * FROM branches').filter(b => c.user.role === 'owner' || b.id === c.user.branch_id),
         places: all('SELECT id,name_en,name_ar,active,warehouse FROM branches'), // stock can be asked of any of them
         categories: all('SELECT * FROM categories'),
-        products: all('SELECT * FROM products').map(p => ({ ...p, sizes: (sizes.get(p.id) || []).map(({ std_cost, ...s }) => ({ ...s, ...(staff && { std_cost }), recipe: recipes.get(s.id) || [] })) })),
+        products: all('SELECT p.*, (SELECT version FROM product_images WHERE product_id=p.id) AS image FROM products p').map(p => ({ ...p, sizes: (sizes.get(p.id) || []).map(({ std_cost, ...s }) => ({ ...s, ...(staff && { std_cost }), recipe: recipes.get(s.id) || [] })) })),
         toppings: all('SELECT * FROM toppings').map(({ std_cost, ...x }) => (staff ? { ...x, std_cost } : x)),
         ingredients: staff ? all('SELECT * FROM ingredients') : all('SELECT id,name_en,name_ar,unit FROM ingredients WHERE id IN (SELECT makes_id FROM sizes)'), // a cashier records what batches make
         suppliers: staff ? all('SELECT id,name,phone,active FROM suppliers') : [],
@@ -621,6 +624,25 @@ export function createApp({ file = ':memory:', secure = false, setupCode = rando
       return { id };
     }],
 
+    // Item photos. The browser shrinks them first; the version in the address lets it keep them.
+    'POST /api/products/image': [OWNER, (c, b) => {
+      const { id } = exists('products', b.id);
+      if (b.image === null) { run('DELETE FROM product_images WHERE product_id=?', id); return { version: null }; }
+      const data = typeof b.image === 'string' ? Buffer.from(b.image, 'base64') : Buffer.alloc(0), type = imageType(data);
+      if (!type) fail('image_unreadable');
+      const version = Math.max(Date.now(), (get('SELECT version FROM product_images WHERE product_id=?', id)?.version || 0) + 1);
+      run('INSERT INTO product_images VALUES(?,?,?,?) ON CONFLICT DO UPDATE SET version=excluded.version, type=excluded.type, data=excluded.data', id, version, type, data);
+      return { version };
+    }],
+    'GET /api/products/image': [ALL, c => {
+      const p = get('SELECT type, data FROM product_images WHERE product_id=?', Number(c.query.get('id'))) || fail('not_found', 404);
+      c.headers = { 'content-type': p.type, 'cache-control': 'private, max-age=31536000, immutable' };
+      return Buffer.from(p.data);
+    }],
+    // What this branch sold most in the last 30 days, for the first page of the cashier screen.
+    'GET /api/popular': [ALL, c => all(`SELECT product_id FROM order_items i JOIN orders o ON o.id=i.order_id WHERE branch_id=? AND day>=? AND status='paid' GROUP BY product_id ORDER BY SUM(i.qty) DESC, product_id LIMIT 12`,
+      branchFor(c, c.query.get('branch') ? Number(c.query.get('branch')) : null), daysAgo(30)).map(x => x.product_id)],
+
     // ---- safes and banks ----
     'GET /api/money': [MANAGE, c => {
       const owner = c.user.role === 'owner';
@@ -788,6 +810,24 @@ export function createApp({ file = ':memory:', secure = false, setupCode = rando
     'POST /api/expenses/void': [MANAGE, (c, b) => { const e = owned(c, 'expenses', b.id); run('UPDATE expenses SET voided=1 WHERE id=?', e.id); restate(e.shift_id); return { ok: true }; }],
 
     // ---- reports ----
+    // The home page: how today is going, and what is waiting for someone.
+    'GET /api/overview': [MANAGE, c => {
+      const f = branchFilter(c), day = today(), from = daysAgo(13), owner = c.user.role === 'owner';
+      const both = `SELECT branch_id, day, total, 1 AS orders FROM orders WHERE ${f.sql} AND day>=? AND status='paid' UNION ALL SELECT branch_id, day, sales, orders FROM history WHERE ${f.sql} AND day>=?`, args = [...f.args, from, ...f.args, from];
+      const sold = new Map(all(`SELECT branch_id, SUM(total) AS total, SUM(orders) AS orders FROM (${both}) WHERE day=? GROUP BY branch_id`, ...args, day).map(x => [x.branch_id, x]));
+      const shops = all('SELECT id, warehouse, active FROM branches').filter(b => !f.args.length || b.id === f.args[0]), mine = f.args[0];
+      const requests = all("SELECT from_id, to_id, status FROM stock_requests WHERE status IN ('new','sent')").filter(r => !f.args.length || (r.status === 'new' ? r.from_id : r.to_id) === mine).length;
+      const lacking = all(`SELECT branch_id, COUNT(*) AS n FROM stock s JOIN ingredients i ON i.id=s.ingredient_id JOIN branches b ON b.id=branch_id WHERE ${f.sql} AND i.active=1 AND b.active=1 AND (s.qty<0 OR (i.low_level>0 AND s.qty<=i.low_level)) GROUP BY branch_id`, ...f.args);
+      return {
+        day, days: all(`SELECT day, SUM(total) AS total, SUM(orders) AS orders FROM (${both}) GROUP BY day ORDER BY day`, ...args),
+        branches: shops.filter(b => b.active && !b.warehouse).map(b => ({ branch_id: b.id, total: sold.get(b.id)?.total || 0, orders: sold.get(b.id)?.orders || 0, open: openShift(b.id)?.day ?? null })).sort((a, b) => b.total - a.total),
+        products: all(`SELECT product_id, SUM(i.qty) AS qty FROM order_items i JOIN orders o ON o.id=i.order_id WHERE ${f.sql} AND day=? AND status='paid' GROUP BY product_id ORDER BY qty DESC, product_id LIMIT 5`, ...f.args, day),
+        todo: {
+          requests, late: shops.filter(b => { const s = openShift(b.id); return s && s.day < day; }).map(b => b.id),
+          to_approve: owner ? get(`SELECT COUNT(*) AS n FROM purchase_orders WHERE ${f.sql} AND status='requested'`, ...f.args).n : 0, low: lacking.map(x => ({ branch_id: x.branch_id, n: x.n }))
+        }
+      };
+    }],
     'GET /api/report': [MANAGE, c => {
       const f = branchFilter(c), a = [...f.args, ...range(c)], w = `${f.sql} AND day BETWEEN ? AND ?`;
       const t = get(`SELECT COALESCE(SUM(total) FILTER(WHERE status='paid'),0) AS sales, COALESCE(SUM(tax) FILTER(WHERE status='paid'),0) AS tax,
@@ -947,11 +987,11 @@ export function createApp({ file = ':memory:', secure = false, setupCode = rando
       status = e instanceof ApiError ? e.status : 500;
       out = { error: e instanceof ApiError ? e.message : 'server_error' };
     }
-    send(status, out, Buffer.isBuffer(out) ? { 'content-type': 'application/octet-stream', 'content-disposition': `attachment; filename="tlab-${today()}.db"` } : c.cookie && status === 200 ? { 'set-cookie': c.cookie } : {});
+    send(status, out, Buffer.isBuffer(out) ? c.headers || { 'content-type': 'application/octet-stream', 'content-disposition': `attachment; filename="tlab-${today()}.db"` } : c.cookie && status === 200 ? { 'set-cookie': c.cookie } : {});
   }
 
-  const TYPES = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml' };
-  const FILES = new Set(['index.html', 'app.js', 'offers.js', 'i18n.js', 'style.css', 'icon.svg']);
+  const TYPES = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml', '.woff2': 'font/woff2' };
+  const FILES = new Set(['index.html', 'app.js', 'offers.js', 'i18n.js', 'icons.js', 'style.css', 'icon.svg', 'rubik-arabic.woff2', 'rubik-latin.woff2']);
   const server = http.createServer(async (req, res) => {
     try {
       res.setHeader('x-content-type-options', 'nosniff');

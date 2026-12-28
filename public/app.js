@@ -1,5 +1,6 @@
 import { t, nm, lang, setLang, applyLang, errText } from './i18n.js';
 import { couponCut } from './offers.js';
+import { icon, art } from './icons.js';
 
 // ---- helpers ----
 // Text always goes in as text nodes, so names typed by staff can never run as code.
@@ -16,6 +17,8 @@ function h(tag, props, ...kids) {
   e.append(...kids.flat(3).filter(x => x != null && x !== false));
   return e;
 }
+// The item's photo, or a drawing of it until there is one.
+const picture = p => { const c = find(S.categories, p.category_id); return h('span', { class: 'pic' }, p.image ? h('img', { src: `/api/products/image?id=${p.id}&v=${p.image}`, alt: '', loading: 'lazy' }) : art(`${p.name_en} ${p.name_ar}`, c ? `${c.name_en} ${c.name_ar}` : '')); };
 const btn = (label, onclick, cls = '', props = {}) => h('button', { type: 'button', class: cls, onclick, ...props }, label);
 const root = document.getElementById('app');
 let S = null; // data from the server
@@ -69,7 +72,7 @@ const totals = pairs => h('div', { class: 'totals' }, pairs.map(([a, b]) => h('s
 const activeTag = x => h('span', { class: 'tag ' + (x.active ? 'good' : 'off') }, t(x.active ? 'active' : 'inactive'));
 
 // ---- dialogs and forms ----
-function dialog(title, body, { submit, action, wide, cancel = t('cancel'), extra, after } = {}) {
+function dialog(title, body, { submit, action, wide, cancel = t('cancel'), extra, after, head } = {}) {
   const errors = h('div');
   const d = h('dialog', { class: wide ? 'wide' : null, 'aria-label': title, onclose: () => d.remove() },
     h('form', {
@@ -80,7 +83,7 @@ function dialog(title, body, { submit, action, wide, cancel = t('cancel'), extra
         try { await submit(e.target); d.close(); } catch (x) { if (!(x instanceof Error) || !x.message) throw x; errors.replaceChildren(errorBox(x)); errors.scrollIntoView({ block: 'nearest' }); }
         b.disabled = false;
       }
-    }, h('h2', null, title), body, errors, h('div', { class: 'actions' }, extra, btn(cancel, () => d.close()), action && h('button', { class: 'primary' }, action))));
+    }, head || h('h2', null, title), body, errors, h('div', { class: 'actions' }, extra, btn(cancel, () => d.close()), action && h('button', { class: 'primary' }, action))));
   root.append(d); after?.(d); d.showModal();
   return d;
 }
@@ -113,7 +116,7 @@ async function saved(refresh = true) { if (refresh) await load(); render(); toas
 const confirmDialog = (title, msg, action, submit) => dialog(title, h('p', null, msg), { action, submit, cancel: t('keep') });
 const oneBranch = () => branch || (S.branches.length === 1 ? S.branches[0].id : null);
 const sells = b => !find(S.branches, b)?.warehouse;
-const branchTiles = (title, list = on(S.branches)) => card(title, null, h('div', { class: 'grid' }, list.map(b => btn(nm(b), () => { branch = b.id; keep(); render(); }, 'drink'))));
+const branchTiles = (title, list = on(S.branches)) => card(title, null, h('div', { class: 'grid' }, list.map(b => btn([icon('branch'), h('b', null, nm(b))], () => { branch = b.id; keep(); render(); }, 'place'))));
 const needBranch = f => () => (oneBranch() ? f(oneBranch()) : toast(t('choose_branch')));
 
 // ---- sign in and first run ----
@@ -168,6 +171,11 @@ function importedDialog(r, more, failed) {
 
 // ---- frame ----
 const VIEWS = { home: [homeView, 'manager'], shift: [shiftView, 'cashier'], pos: [posView, 'cashier'], kitchen: [kitchenView, 'cashier'], prep: [prepView, 'cashier'], orders: [ordersView, 'cashier'], stock: [stockView, 'manager'], requests: [requestsView, 'manager'], purchases: [purchasesView, 'manager'], expenses: [expensesView, 'manager'], money: [moneyView, 'manager'], customers: [customersView, 'manager'], returns: [returnsView, 'manager'], reports: [reportsView, 'manager'], menu: [menuView, 'owner'], settings: [settingsView, 'owner'] };
+// The menu follows the work: sell, stock, money, set-up.
+const GROUPS = [['', ['home']], ['g_sell', ['pos', 'kitchen', 'orders', 'shift', 'returns', 'customers']], ['g_stock', ['stock', 'requests', 'purchases', 'prep']], ['g_money', ['money', 'expenses', 'reports']], ['g_setup', ['menu', 'settings']]];
+const TABS = { cashier: ['pos', 'kitchen', 'orders', 'shift'], manager: ['home', 'pos', 'stock', 'orders'], owner: ['home', 'reports', 'stock', 'money'] };
+const slim = matchMedia('(max-width:1100px)'), railed = () => S.user.role === 'cashier' || slim.matches;
+slim.addEventListener('change', () => { if (S) root.querySelector('.shell')?.classList.toggle('rail', railed()); });
 const RANK = { cashier: 0, manager: 1, owner: 2 };
 const allowed = v => VIEWS[v] && RANK[S.user.role] >= RANK[VIEWS[v][1]] && (v !== 'requests' || S.places.length > 1);
 let view, renderId = 0;
@@ -182,29 +190,46 @@ async function render() {
     ? h('select', { 'aria-label': t('branch'), onchange: e => { branch = Number(e.target.value) || null; keep(); render(); } }, h('option', { value: '' }, t('all_branches')), on(S.branches).map(b => h('option', { value: b.id, selected: b.id === branch }, nm(b))))
     : S.user.role !== 'owner' && h('span', { class: 'hint' }, nm(S.branches[0]));
   const tools = h('div', { class: 'row wrap' });
-  root.replaceChildren(h('div', { class: 'shell' },
-    h('nav', { class: 'side' }, h('div', { class: 'brand' }, h('img', { src: 'icon.svg', alt: '' }), h('span', null, S.settings.shop_name)),
-      Object.keys(VIEWS).filter(allowed).map(k => h('a', { href: '#' + k, 'aria-current': k === view ? 'page' : null }, t(k))),
-      h('div', { class: 'foot' }, h('div', { class: 'who' }, S.user.name, h('br'), t(S.user.role)), langButton(), btn(t('change_password'), passwordDialog), btn(t('sign_out'), async () => { try { await api('logout', {}); } catch (e) { return toast(errText(e.message)); } S = null; cart = []; discount = 0; orderKey = null; branch = null; sale = freshSale(); sessionStorage.removeItem('open'); gate(); }))),
-    h('main', null, h('div', { class: 'top' }, h('h1', null, t(view)), tools, pickBranch), body)));
+  root.replaceChildren(h('div', { class: 'shell' + (railed() ? ' rail' : '') },
+    h('nav', { class: 'side', 'aria-label': t('menu_word') }, h('div', { class: 'brand' }, h('img', { src: 'icon.svg', alt: '' }), h('span', null, S.settings.shop_name)),
+      GROUPS.map(([g, list]) => [g && S.user.role !== 'cashier' && list.some(allowed) && h('span', { class: 'group' }, t(g)), list.filter(allowed).map(navLink)]),
+      h('button', { type: 'button', class: 'me', onclick: meDialog }, h('span', { class: 'face', 'aria-hidden': 'true' }, S.user.name.trim()[0]), h('span', null, h('b', null, S.user.name), h('small', null, t(S.user.role))))),
+    h('nav', { class: 'tabs', 'aria-label': t('menu_word') }, TABS[S.user.role].map(navLink), btn([icon('more'), h('span', null, t('more'))], moreDialog, TABS[S.user.role].includes(view) ? '' : 'on')),
+    h('main', { class: 'v-' + view }, h('div', { class: 'top' }, h('h1', null, t(view)), tools, pickBranch), body)));
   root.querySelector('.side [aria-current]')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
   try { const out = await VIEWS[view][0](tools); if (id === renderId) body.replaceChildren(...[out].flat().filter(Boolean)); }
   catch (e) { if (id === renderId && S) body.replaceChildren(errorBox(e), btn(t('retry'), render)); if (!errKnown(e)) console.error(e); }
 }
+const navLink = k => h('a', { href: '#' + k, 'aria-current': k === view ? 'page' : null }, icon(k), h('span', null, t(k)));
+const signOut = async () => { try { await api('logout', {}); } catch (e) { return toast(errText(e.message)); } S = null; cart = []; discount = 0; orderKey = null; branch = null; sale = freshSale(); sessionStorage.removeItem('open'); gate(); };
+const accountButtons = close => h('div', { class: 'account' }, btn([icon('lang'), t('language')], () => { close(); setLang(lang === 'ar' ? 'en' : 'ar'); render(); }, '', { lang: lang === 'ar' ? 'en' : 'ar' }), btn([icon('key'), t('change_password')], () => { close(); passwordDialog(); }), btn([icon('out'), t('sign_out')], () => { close(); signOut(); }, 'danger'));
+function meDialog() { const d = dialog(`${S.user.name} · ${t(S.user.role)}`, accountButtons(() => d.close()), { cancel: t('close') }); }
+function moreDialog() { const d = dialog(t('more'), [GROUPS.map(([, list]) => list.filter(allowed)).filter(x => x.length).map(list => h('div', { class: 'pages', onclick: e => { if (e.target.closest('a')) d.close(); } }, list.map(navLink))), accountButtons(() => d.close())], { cancel: t('close') }); }
 const errKnown = e => /^[a-z_]+$/.test(e.message);
 function passwordDialog() {
   formDialog(t('change_password'), [{ k: 'current', type: 'password', any: true, label: t('current_password'), auto: 'current-password' }, { k: 'password', type: 'password', label: t('new_password'), hint: t('password_hint'), auto: 'new-password' }], async v => { await api('password', v); toast(t('saved')); });
 }
 
-// ---- home: today's numbers and one tile per task ----
+// ---- home: how today is going and what is waiting ----
 async function homeView() {
-  const r = await api(`report?from=${S.today}&to=${S.today}${branch ? '&branch=' + branch : ''}`), sales = r.sales + r.past.sales, orders = r.orders + r.past.orders;
-  const wait = allowed('requests') ? (await api('requests' + (branch ? '?branch=' + branch : ''))).filter(myTurn).length : 0;
-  const stat = (l, v) => h('div', { class: 'card' }, h('span', null, l), h('b', null, v));
-  return [wait > 0 && h('p', { class: 'note gap' }, h('a', { href: '#requests' }, `${t('requests_waiting')}: ${n(wait)}`)), h('div', { class: 'stats' }, stat(t('sales_today'), money(sales)), stat(t('invoices'), n(orders)), stat(t('avg_order'), money(orders ? Math.round(sales / orders) : 0)), stat(t('discounts'), money(r.discounts))),
-    r.past.orders > 0 && h('p', { class: 'hint gap' }, t('includes_imported'), ' ', money(r.past.sales)),
-    h('div', { class: 'tiles' }, Object.keys(VIEWS).filter(k => k !== 'home' && allowed(k)).map(k => h('a', { href: '#' + k, class: 'tile' }, h('b', null, t(k)), h('span', null, t('d_' + k)))))];
+  const r = await api('overview' + (branch ? '?branch=' + branch : '')), of = d => r.days.find(x => x.day === d) || { total: 0, orders: 0 }, now = of(r.day), week = Array.from({ length: 7 }, (_, i) => of(addDays(r.day, -1 - i)).total);
+  const branchName = id => nm(find(S.branches, id)), go = (k, label, hint, tone = 'warn') => h('a', { href: '#' + k, class: 'todo ' + tone }, icon(k), h('span', null, h('b', null, label), hint && h('small', null, hint)));
+  const { todo } = r, short = todo.low.reduce((a, x) => a + x.n, 0), closed = r.branches.filter(b => !b.open);
+  const waiting = [
+    todo.late.length > 0 && go('shift', `${t('not_closed')}: ${n(todo.late.length)}`, todo.late.map(branchName).join('، '), 'bad'),
+    todo.requests > 0 && allowed('requests') && go('requests', `${t('requests_waiting')}: ${n(todo.requests)}`),
+    todo.to_approve > 0 && go('purchases', `${t('orders_to_approve')}: ${n(todo.to_approve)}`),
+    short > 0 && go('stock', `${t('short_items')}: ${n(short)}`, S.branches.length > 1 && !branch ? todo.low.sort((a, b) => b.n - a.n).slice(0, 3).map(x => `${branchName(x.branch_id)} ${n(x.n)}`).join('، ') : null)
+  ].filter(Boolean);
+  const top = Math.max(1, ...r.branches.map(b => b.total)), small = (l, v) => h('div', null, h('span', null, l), h('b', null, v));
+  return [h('div', { class: 'home' },
+    h('section', { class: 'card hero' }, h('span', null, t('sales_today')), h('strong', null, money(now.total)), h('div', { class: 'facts' }, small(t('invoices'), n(now.orders)), small(t('avg_order'), money(now.orders ? Math.round(now.total / now.orders) : 0)), small(t('all_yesterday'), money(of(addDays(r.day, -1)).total)), small(t('day_average'), money(Math.round(week.reduce((a, x) => a + x, 0) / 7))))),
+    h('section', { class: 'card' }, h('header', null, h('h2', null, t('needs_you'))), waiting.length ? waiting : h('p', { class: 'fine' }, icon('check'), t('all_good')))),
+  h('div', { class: 'quick' }, ['pos', 'purchases', 'expenses', 'orders', 'reports'].map(k => h('a', { href: '#' + k }, icon(k), h('span', null, t('q_' + k))))),
+  h('div', { class: 'home' }, h('div', { class: 'stack' }, card(`${t('last14')} (${S.settings.currency})`, h('a', { href: '#reports' }, t('all_reports')), r.days.length ? columns(r.days, addDays(r.day, -13), r.day) : h('p', { class: 'empty' }, t('no_sales'))), card(t('best_today'), null, bestList(r.products))),
+    r.branches.length > 1 && card(t('branches_today'), closed.length > 0 && h('span', { class: 'hint' }, `${n(r.branches.length - closed.length)} / ${n(r.branches.length)} ${t('open_now')}`), h('div', { class: 'shops' }, r.branches.map(b => h('button', { type: 'button', onclick: () => { branch = b.branch_id; keep(); render(); } }, h('span', { class: 'row' }, h('b', null, branchName(b.branch_id)), h('span', { class: 'tag ' + (b.open ? 'good' : 'off') }, t(b.open ? 'open_now' : 'closed_now')), money(b.total)), h('span', { class: 'track' }, b.total > 0 && h('span', { class: 'hb', 'width%': b.total / top * 100 })), h('small', null, `${n(b.orders)} ${t('invoice_n')}`))))))];
 }
+const bestList = list => (list.length ? h('div', { class: 'best' }, list.map(x => { const p = find(S.products, x.product_id); return h('div', null, picture(p), h('span', null, h('b', null, nm(p)), h('small', null, `${t('sold_n')}: ${n(x.qty)} · ${catOf(p.id)}`))); })) : h('p', { class: 'empty' }, t('no_sales_today')));
 
 // ---- cashier ----
 const freshSale = () => ({ type: 'dine_in', app: null, fee: 0 });
@@ -213,33 +238,41 @@ const catOf = id => { const c = find(S.categories, find(S.products, id)?.categor
 const heldKey = () => 'held:' + S.user.id;
 const held = () => { try { return JSON.parse(localStorage.getItem(heldKey())) || []; } catch { return []; } };
 const setHeld = l => localStorage.setItem(heldKey(), JSON.stringify(l));
-let category = null;
+let category; // the tab the cashier chose; until then the page opens on what sells most
 const cartTotal = () => cart.reduce((a, l) => a + l.unit * l.qty, 0);
 const touch = () => { orderKey = null; }; // an edited order is a new order
-async function posView() {
+async function posView(tools) {
   if (S.branches.length === 1 && !sells(oneBranch())) return h('p', { class: 'empty' }, t('warehouse_note'));
   if (!oneBranch() || !sells(oneBranch())) return branchTiles(t('choose_branch_sell'), on(S.branches).filter(x => !x.warehouse));
-  const { open, last_left } = await api('shift?branch=' + oneBranch());
+  const [{ open, last_left }, popular] = await Promise.all([api('shift?branch=' + oneBranch()), api('popular?branch=' + oneBranch())]);
   if (!open) return closedCard(last_left);
   const sold = on(S.products).filter(p => p.options !== 'prep' && p.sizes.length && find(S.categories, p.category_id).active);
   if (!sold.length) return h('p', { class: 'empty' }, t('no_menu'));
   const cats = on(S.categories).filter(c => sold.some(p => p.category_id === c.id));
+  const best = popular.map(id => sold.find(p => p.id === id)).filter(Boolean);
+  let tab = category === 'all' || cats.some(c => c.id === category) ? category : best.length < 4 ? 'all' : 'top';
   let q = '';
   const search = searchBox(v => { q = v; draw(); });
-  const grid = h('div', { class: 'grid' }), bar = h('div', { class: 'cats' }), cartBox = h('section', { class: 'card cart', 'aria-label': t('order') });
+  const grid = h('div', { class: 'grid' }), bar = h('div', { class: 'cats kinds' }), cartBox = h('section', { class: 'card cart', 'aria-label': t('order') });
   const draw = () => {
-    bar.replaceChildren(...[{ id: null }, ...cats].map(c => btn(c.id ? nm(c) : t('all'), () => { category = c.id; draw(); }, '', { 'aria-pressed': String(category === c.id) })));
-    const shown = sold.filter(p => (q ? match(q, p.name_en, p.name_ar, catOf(p.id)) : !category || p.category_id === category));
-    grid.replaceChildren(...shown.length ? shown.map(p => h('button', { type: 'button', class: 'drink', onclick: () => (p.options === 'none' && p.sizes.length === 1 ? addLine(plainLine(p), drawCart) : drinkDialog(p, drawCart)) }, h('b', null, nm(p)), (q || !category) && h('small', null, catOf(p.id)),
-      h('span', { class: 'prices' }, p.sizes.length === 1 ? money(p.sizes[0].price) : p.sizes.map(x => h('span', null, nm(x), ' ', h('b', { class: 'num' }, amount(x.price))))))) : [h('p', { class: 'empty' }, t('no_match'))]);
+    const pick = (id, label, pic) => btn([pic, label], () => { tab = category = id; q = search.value = ''; draw(); scrollTo(0, 0); }, '', { 'aria-pressed': String(!q && tab === id) });
+    bar.replaceChildren(...[best.length >= 4 && pick('top', t('most_sold'), icon('star')), pick('all', t('all'), icon('grid')), ...cats.map(c => pick(c.id, nm(c), picture(sold.find(p => p.category_id === c.id))))].filter(Boolean));
+    const shown = !q && tab === 'top' ? best : sold.filter(p => (q ? match(q, p.name_en, p.name_ar, catOf(p.id)) : tab === 'all' || p.category_id === tab));
+    grid.replaceChildren(...shown.length ? shown.map(p => h('button', { type: 'button', class: 'drink', 'data-id': p.id, onclick: () => (p.options === 'none' && p.sizes.length === 1 ? addLine(plainLine(p), drawCart) : drinkDialog(p, drawCart)) }, picture(p), h('b', null, nm(p)), (q || !cats.some(c => c.id === tab)) && h('small', null, catOf(p.id)), h('span', { class: 'price' }, p.sizes.length > 1 && h('small', null, t('from_price'), ' '), money(Math.min(...p.sizes.map(x => x.price)))))) : [h('p', { class: 'empty' }, t('no_match'))]);
+    marks();
   };
-  const drawCart = () => drawCartInto(cartBox, drawCart);
+  // How many of each item are in the order, shown on its picture.
+  const marks = () => grid.querySelectorAll('.drink').forEach(e => { const k = cart.filter(l => l.product_id === Number(e.dataset.id)).reduce((a, l) => a + l.qty, 0); e.querySelector('.count')?.remove(); if (k) e.append(h('span', { class: 'count' }, n(k))); });
+  const showCart = on => { cartBox.classList.toggle('open', on); document.body.classList.toggle('locked', on); };
+  const cartBar = h('button', { type: 'button', class: 'cartbar', onclick: () => showCart(true) });
+  tools.append(search);
+  const drawCart = () => { drawCartInto(cartBox, drawCart, () => showCart(false)); marks(); const k = cart.reduce((a, l) => a + l.qty, 0); cartBar.hidden = !k; if (!k) showCart(false); cartBar.replaceChildren(h('span', { class: 'count' }, n(k)), h('b', null, t('show_order')), money(cartTotal())); };
   draw(); drawCart();
-  return [open.late && h('p', { class: 'note gap' }, `${t('shift_late')} ${dayName(open.day)}. `, h('a', { href: '#shift' }, t('close_day'))), h('div', { class: 'pos' }, h('div', null, search, bar, grid), cartBox)];
+  return [open.late && h('p', { class: 'note gap' }, `${t('shift_late')} ${dayName(open.day)}. `, h('a', { href: '#shift' }, t('close_day'))), h('div', { class: 'pos' }, h('div', null, bar, grid), cartBox), cartBar];
 }
-const describe = l => { const o = find(S.products, l.product_id)?.options || 'full'; return [catOf(l.product_id), nm(l, 'size'), o !== 'none' && `${t('sugar')} ${l.sugar}%`, o === 'full' && t('ice_' + l.ice), ...l.toppings.map(x => nm(x))].filter(Boolean).join(lang === 'ar' ? '، ' : ', '); };
+const describe = (l, brief) => { const o = find(S.products, l.product_id)?.options || 'full'; return [catOf(l.product_id), nm(l, 'size'), o !== 'none' && !(brief && l.sugar === 100) && `${t('sugar')} ${l.sugar}%`, o === 'full' && !(brief && l.ice === 'normal') && t('ice_' + l.ice), ...l.toppings.map(x => nm(x))].filter(Boolean).join(lang === 'ar' ? '، ' : ', '); };
 const stepper = (get, set) => { const s = h('span', { class: 'num' }, get()); const go = d => { set(Math.min(100, Math.max(1, get() + d))); s.textContent = get(); }; return h('div', { class: 'step', role: 'group', 'aria-label': t('qty') }, btn('−', () => go(-1), '', { 'aria-label': '−1' }), s, btn('+', () => go(1), '', { 'aria-label': '+1' })); };
-const chips = (label, name, opts, chosen, type = 'radio') => h('fieldset', null, h('legend', null, label), h('div', { class: 'chips' }, opts.map(([v, l]) => h('label', null, h('input', { type, name, value: v, checked: Array.isArray(chosen) ? chosen.includes(v) : v === chosen }), h('span', null, l)))));
+const chips = (label, name, opts, chosen, type = 'radio', cls = '') => h('fieldset', null, h('legend', null, label), h('div', { class: 'chips ' + cls }, opts.map(([v, l]) => h('label', null, h('input', { type, name, value: v, checked: Array.isArray(chosen) ? chosen.includes(v) : v === chosen }), h('span', null, l)))));
 const plainLine = p => { const s = p.sizes[0]; return { product_id: p.id, size_id: s.id, name_en: p.name_en, name_ar: p.name_ar, size_en: s.name_en, size_ar: s.name_ar, sugar: 100, ice: 'normal', toppings: [], unit: s.price, qty: 1 }; };
 function addLine(line, done) {
   const key = l => JSON.stringify([l.size_id, l.sugar, l.ice, l.toppings.map(x => x.id)]), same = cart.find(l => key(l) === key(line) && l.qty + line.qty <= 100);
@@ -248,24 +281,27 @@ function addLine(line, done) {
 }
 function drinkDialog(p, done, old) {
   let qty = old?.qty || 1;
-  dialog(nm(p), [
-    chips(t('size'), 'size', p.sizes.map(s => [s.id, [nm(s), ' · ', money(s.price)]]), old?.size_id || p.sizes[0].id),
-    p.options !== 'none' && chips(t('sugar'), 'sugar', [0, 25, 50, 75, 100].map(x => [x, x + '%']), old ? old.sugar : 100),
-    p.options === 'full' && chips(t('ice'), 'ice', ['none', 'less', 'normal'].map(x => [x, t('ice_' + x)]), old?.ice || 'normal'),
-    p.options !== 'none' && on(S.toppings).length > 0 && chips(t('toppings'), 'top', on(S.toppings).map(x => [x.id, [nm(x), ' +', money(x.price)]]), old?.toppings.map(x => x.id) || [], 'checkbox'),
-    h('div', { class: 'row' }, h('b', null, t('qty')), stepper(() => qty, v => { qty = v; }))
-  ].filter(Boolean), {
+  const read = f => { const d = new FormData(f), s = find(p.sizes, d.get('size')), toppings = d.getAll('top').map(id => find(S.toppings, id)); return { d, s, toppings, unit: s.price + toppings.reduce((a, x) => a + x.price, 0) }; };
+  const d = dialog(nm(p), [
+    chips(t('size'), 'size', p.sizes.map(s => [s.id, [h('b', null, nm(s)), money(s.price)]]), old?.size_id || p.sizes[0].id, 'radio', 'big'),
+    p.options !== 'none' && chips(t('sugar'), 'sugar', [0, 25, 50, 75, 100].map(x => [x, x + '%']), old ? old.sugar : 100, 'radio', 'even'),
+    p.options === 'full' && chips(t('ice'), 'ice', ['none', 'less', 'normal'].map(x => [x, t('ice_' + x)]), old?.ice || 'normal', 'radio', 'even'),
+    p.options !== 'none' && on(S.toppings).length > 0 && chips(t('toppings'), 'top', on(S.toppings).map(x => [x.id, [h('b', null, nm(x)), h('small', null, '+', amount(x.price))]]), old?.toppings.map(x => x.id) || [], 'checkbox', 'extra'),
+    ].filter(Boolean), {
+    head: h('header', { class: 'dh' }, picture(p), h('div', null, h('h2', null, nm(p)), h('small', null, catOf(p.id)))), extra: stepper(() => qty, v => { qty = v; price(); }),
     action: t(old ? 'save' : 'add_to_order'), submit: f => {
-      const d = new FormData(f), s = find(p.sizes, d.get('size')), toppings = d.getAll('top').map(id => find(S.toppings, id));
-      const line = { product_id: p.id, size_id: s.id, name_en: p.name_en, name_ar: p.name_ar, size_en: s.name_en, size_ar: s.name_ar, sugar: Number(d.get('sugar') ?? 100), ice: d.get('ice') ?? 'normal', toppings, unit: s.price + toppings.reduce((a, x) => a + x.price, 0), qty };
+      const { d, s, toppings, unit } = read(f);
+      const line = { product_id: p.id, size_id: s.id, name_en: p.name_en, name_ar: p.name_ar, size_en: s.name_en, size_ar: s.name_ar, sugar: Number(d.get('sugar') ?? 100), ice: d.get('ice') ?? 'normal', toppings, unit, qty };
       if (old) { cart[cart.indexOf(old)] = line; touch(); done(); return; }
       addLine(line, done);
     }
   });
+  const price = () => d.querySelector('button.primary').replaceChildren(t(old ? 'save' : 'add_to_order'), ' · ', money(read(d.querySelector('form')).unit * qty));
+  d.classList.add('drinkd'); d.addEventListener('change', price); price();
 }
 // `discount` holds money in minor units, or hundredths of a percent when `percent` is on.
 const discountOf = sub => sale.coupon ? couponCut(sale.coupon, cart.map(l => { const p = find(S.products, l.product_id); return { category_id: p?.category_id, price: p?.sizes.find(s => s.id === l.size_id)?.price ?? l.unit, unit: l.unit, qty: l.qty }; })) : (percent ? Math.round(sub * discount / 10000) : Math.min(discount, sub));
-function drawCartInto(box, redraw) {
+function drawCartInto(box, redraw, back) {
   const sub = cartTotal(), cut = () => discountOf(sub);
   if (!cart.length) { discount = 0; percent = false; sale.coupon = null; }
   const app = sale.type === 'delivery' && find(on(S.apps), sale.app), fees = S.settings.delivery_fees.split(',').filter(Boolean).map(x => minor(x));
@@ -274,20 +310,25 @@ function drawCartInto(box, redraw) {
   const set = x => { Object.assign(sale, x); touch(); redraw(); }, list = held().filter(x => x.branch === oneBranch());
   keep();
   const total = () => sub - cut() + sale.fee, big = h('span', null, money(total()));
-  box.replaceChildren(h('header', null, h('h2', null, t('order')), cart.length ? btn(t('clear'), () => confirmDialog(t('clear_order'), t('clear_order_q'), t('clear'), async () => { cart = []; sale = freshSale(); touch(); redraw(); }), 'small danger') : ''),
-    h('div', { class: 'types', role: 'group', 'aria-label': t('order_type') }, ['dine_in', 'takeaway', 'delivery'].map(x => btn(t(x), () => set({ type: x }), '', { 'aria-pressed': String(sale.type === x) }))),
+  const askCoupon = () => formDialog(t('add_coupon'), [{ k: 'code', label: t('coupon_code'), dir: 'ltr' }], async v => { const x = await api('coupon?code=' + encodeURIComponent(v.code)); discount = 0; set({ coupon: x }); }, { action: t('apply') });
+  const hold = () => { setHeld([...held(), { branch: oneBranch(), at: new Date().toISOString(), cart, discount, percent, sale }]); cart = []; sale = freshSale(); touch(); redraw(); toast(t('held_ok')); };
+  const extra = (k, label, act, props) => btn([icon(k), h('span', null, label)], act, '', props);
+  const editLine = l => { const p = find(S.products, l.product_id); if (p?.sizes.some(s => s.id === l.size_id)) drinkDialog(p, redraw, l); else toast(errText('item_unavailable')); };
+  const setQty = (l, i, v) => { if (v < 1) cart.splice(i, 1); else l.qty = Math.min(100, v); touch(); redraw(); };
+  box.replaceChildren(h('header', null, btn(t('back_to_items'), back, 'small back'), h('h2', null, t('order')), cart.length ? btn(t('clear'), () => confirmDialog(t('clear_order'), t('clear_order_q'), t('clear'), async () => { cart = []; sale = freshSale(); touch(); redraw(); }), 'small danger') : ''),
+    h('div', { class: 'types', role: 'group', 'aria-label': t('order_type') }, ['dine_in', 'takeaway', 'delivery'].map(x => btn([icon(x), t(x)], () => set({ type: x }), '', { 'aria-pressed': String(sale.type === x) }))),
     sale.type === 'delivery' && h('div', { class: 'two tight' }, h('label', { class: 'f' }, t('app'), h('select', { onchange: e => set({ app: Number(e.target.value) || null }) }, h('option', { value: '' }, t('no_app')), on(S.apps).map(x => h('option', { value: x.id, selected: x.id === sale.app }, x.name)))),
       !app && fees.length > 0 && h('label', { class: 'f' }, t('delivery_fee'), h('select', { onchange: e => set({ fee: Number(e.target.value) }) }, [0, ...fees].map(x => h('option', { value: x, selected: x === sale.fee }, amount(x)))))) || '',
-    h('div', { class: 'row who' }, sale.customer ? [h('span', null, h('b', null, h('bdi', null, sale.customer.name)), ' ', h('bdi', { class: 'hint' }, sale.customer.phone)), btn('×', () => set({ customer: null }), 'small', { 'aria-label': t('remove_customer') })] : btn(t('add_customer'), () => customerPicker(x => set({ customer: x })), 'small')),
-    h('div', { class: 'lines' }, cart.length ? cart.map((l, i) => h('div', { class: 'line' }, h('div', { class: 'row' }, h('b', null, nm(l)), money(l.unit * l.qty)), h('small', null, describe(l)),
-      h('div', { class: 'row' }, stepper(() => l.qty, v => { l.qty = v; touch(); queueMicrotask(redraw); }), h('div', { class: 'row' }, btn(t('edit'), () => { const p = find(S.products, l.product_id); if (p?.sizes.some(s => s.id === l.size_id)) drinkDialog(p, redraw, l); else toast(errText('item_unavailable')); }, 'small'), btn(t('remove'), () => { cart.splice(i, 1); touch(); redraw(); }, 'small danger'))))) : h('p', { class: 'empty' }, t('empty_order'))),
-    h('div', { class: 'sum' }, h('div', null, t('subtotal'), money(sub)),
-      cart.length > 0 && (sale.coupon ? h('div', null, h('span', null, t('coupon'), ' ', h('bdi', null, sale.coupon.code)), h('div', { class: 'row' }, cut() ? money(-cut()) : h('span', { class: 'tag warn' }, t('coupon_no_cut')), btn('×', () => set({ coupon: null }), 'small', { 'aria-label': t('remove') }))) : h('div', null, btn(t('add_coupon'), () => formDialog(t('add_coupon'), [{ k: 'code', label: t('coupon_code'), dir: 'ltr' }], async v => { const x = await api('coupon?code=' + encodeURIComponent(v.code)); discount = 0; set({ coupon: x }); }, { action: t('apply') }), 'small'))),
+    sale.customer && h('div', { class: 'row who' }, [icon('user'), h('span', null, h('b', null, h('bdi', null, sale.customer.name)), ' ', h('bdi', { class: 'hint' }, sale.customer.phone)), btn('×', () => set({ customer: null }), 'small', { 'aria-label': t('remove_customer') })]) || '',
+    h('div', { class: 'lines' }, cart.length ? cart.map((l, i) => h('div', { class: 'line' }, picture(find(S.products, l.product_id) || l), h('button', { type: 'button', class: 'what', onclick: () => editLine(l), 'aria-label': `${t('edit')} ${nm(l)}` }, h('b', null, nm(l)), h('small', null, describe(l, true))), h('b', { class: 'cost' }, money(l.unit * l.qty)),
+      h('div', { class: 'step', role: 'group', 'aria-label': t('qty') }, btn(l.qty === 1 ? icon('trash') : '−', () => setQty(l, i, l.qty - 1), '', { 'aria-label': l.qty === 1 ? t('remove') : '−1' }), h('span', { class: 'num' }, l.qty), btn('+', () => setQty(l, i, l.qty + 1), '', { 'aria-label': '+1' })))) : h('div', { class: 'none' }, icon('pos'), t('empty_order'))),
+    h('div', { class: 'extras' }, !sale.customer && extra('user', t('customer'), () => customerPicker(x => set({ customer: x }))), !sale.coupon && extra('coupon', t('coupon'), askCoupon, { disabled: !cart.length }), extra('hold', t('hold'), hold, { disabled: !cart.length }), list.length > 0 && extra('orders', `${t('held')} (${n(list.length)})`, () => heldDialog(list, redraw))),
+    h('div', { class: 'sum' }, (cut() > 0 || sale.fee > 0 || S.user.role !== 'cashier') && h('div', null, t('subtotal'), money(sub)),
+      cart.length > 0 && sale.coupon && h('div', null, h('span', null, t('coupon'), ' ', h('bdi', null, sale.coupon.code)), h('div', { class: 'row' }, cut() ? money(-cut()) : h('span', { class: 'tag warn' }, t('coupon_no_cut')), btn('×', () => set({ coupon: null }), 'small', { 'aria-label': t('remove') }))),
       S.user.role !== 'cashier' && cart.length > 0 && !sale.coupon && h('div', null, h('label', { for: 'disc' }, t('discount')), h('div', { class: 'row' }, h('input', { id: 'disc', type: 'number', min: 0, step: '0.01', inputmode: 'decimal', value: discount ? discount / 100 : '', oninput: e => { discount = Math.min(percent ? 10000 : sub, Math.max(0, minor(e.target.value) || 0)); touch(); keep(); big.replaceChildren(money(total())); }, onchange: e => { e.target.value = discount ? discount / 100 : ''; } }),
         h('select', { 'aria-label': t('discount_type'), onchange: e => { percent = e.target.value === '%'; discount = Math.min(percent ? 10000 : sub, discount); touch(); redraw(); } }, h('option', { value: '', selected: !percent }, S.settings.currency), h('option', { value: '%', selected: percent }, '%')))),
       sale.fee > 0 && h('div', null, t('delivery_fee'), money(sale.fee)),
-      h('div', { class: 'big' }, t('total'), big), h('button', { class: 'primary', type: 'button', disabled: !cart.length, onclick: () => payDialog(total(), redraw) }, t('pay')),
-      h('div', null, btn(t('hold'), () => { setHeld([...held(), { branch: oneBranch(), at: new Date().toISOString(), cart, discount, percent, sale }]); cart = []; sale = freshSale(); touch(); redraw(); toast(t('held_ok')); }, 'grow', { disabled: !cart.length }), btn(`${t('held')} (${n(list.length)})`, () => heldDialog(list, redraw), 'grow', { disabled: !list.length }))));
+      h('div', { class: 'big' }, t('total'), big), h('button', { class: 'primary', type: 'button', disabled: !cart.length, onclick: () => payDialog(total(), redraw) }, t('pay'))));
 }
 function heldDialog(list, redraw) {
   const drop = x => setHeld(held().filter(y => y.at !== x.at));
@@ -295,10 +336,10 @@ function heldDialog(list, redraw) {
     h('div', { class: 'row' }, btn(t('open'), () => { if (cart.length) return toast(t('finish_first')); ({ cart, discount, percent, sale } = x); touch(); drop(x); d.close(); redraw(); }, 'small'), btn(t('remove'), () => confirmDialog(t('clear_order'), t('clear_order_q'), t('remove'), async () => { drop(x); d.close(); redraw(); }), 'small danger'))]), ''), { cancel: t('close'), wide: true });
 }
 function payDialog(total, done) {
-  const at = oneBranch(), out = h('b'), cash = h('div', { class: 'two' }, h('label', { class: 'f' }, t('received'), h('input', { name: 'got', type: 'number', min: 0, step: '0.01', inputmode: 'decimal', oninput: () => calc() })), h('div', null, out));
+  const at = oneBranch(), out = h('b', { class: 'change' }), cash = h('div', { class: 'two' }, h('label', { class: 'f' }, t('received'), h('input', { name: 'got', type: 'number', min: 0, step: '0.01', inputmode: 'decimal', oninput: () => calc() })), h('div', null, out));
   const notes = [...new Set([total, ...[5000, 10000, 20000].map(x => Math.ceil(total / x) * x)])];
-  const quick = h('div', { class: 'cats', role: 'group', 'aria-label': t('received') }, notes.map((x, i) => btn(i ? money(x) : t('exact'), () => { d.querySelector('[name=got]').value = x / 100; calc(); })));
-  const d = dialog(t('payment'), [h('p', { class: 'sum' }, h('span', { class: 'big' }, money(total))), chips(t('payment'), 'pay', [...(sale.app ? ['app'] : []), 'cash', 'card', 'wallet', ...(!sale.app && sale.customer?.credit_left ? ['credit'] : [])].map(x => [x, t('p_' + x)]), sale.app ? 'app' : 'cash'), cash, quick], {
+  const quick = h('div', { class: 'cats notes', role: 'group', 'aria-label': t('received') }, notes.map((x, i) => btn(i ? money(x) : t('exact'), e => { quick.querySelectorAll('button').forEach(b => b.setAttribute('aria-pressed', String(b === e.currentTarget))); d.querySelector('[name=got]').value = x / 100; calc(); })));
+  const d = dialog(t('payment'), [h('p', { class: 'due' }, h('span', null, t('total')), money(total)), chips(t('payment'), 'pay', [...(sale.app ? ['app'] : []), 'cash', 'card', 'wallet', ...(!sale.app && sale.customer?.credit_left ? ['credit'] : [])].map(x => [x, [icon(x), h('b', null, t('p_' + x))]]), sale.app ? 'app' : 'cash', 'radio', 'big'), quick, cash], {
     action: t('confirm_payment'), submit: async f => {
       const payment = new FormData(f).get('pay'), got = f.elements.got.value === '' ? null : minor(f.elements.got.value);
       if (payment === 'cash' && got !== null && got < total) throw new Error('cash_short');
@@ -316,11 +357,11 @@ function payDialog(total, done) {
 const typeOf = o => t(o.type) + (o.app ? ` · ${o.app}` : '');
 function receiptDialog(o, got, fresh) {
   const r = (a, b) => h('div', { class: 'r' }, h('span', null, a), b);
-  dialog(`${t('order')} #${o.number}`, h('div', { class: 'receipt' }, h('h2', null, S.settings.shop_name), h('p', { class: 'c' }, `${o[`branch_${lang}`]} · #${o.number}`), h('p', { class: 'c' }, h('bdi', null, `${o.day} ${clock(o.at)}`)), h('p', { class: 'c' }, `${t('cashier')}: ${o.cashier}`), h('p', { class: 'c' }, h('b', null, typeOf(o))), o.customer && [r(t('customer'), h('bdi', null, o.customer.name)), r(t('phone'), h('bdi', null, o.customer.phone)), o.type === 'delivery' && o.customer.address && h('p', null, o.customer.address)], h('hr'),
+  dialog(`${t('order')} #${o.number}`, [fresh && h('div', { class: 'won' }, icon('check'), h('strong', null, `#${o.number}`), h('span', null, t('order_done')), got !== null && got > o.total && h('b', null, t('change'), ' ', money(got - o.total))), h('div', { class: 'receipt' }, h('h2', null, S.settings.shop_name), h('p', { class: 'c' }, `${o[`branch_${lang}`]} · #${o.number}`), h('p', { class: 'c' }, h('bdi', null, `${o.day} ${clock(o.at)}`)), h('p', { class: 'c' }, `${t('cashier')}: ${o.cashier}`), h('p', { class: 'c' }, h('b', null, typeOf(o))), o.customer && [r(t('customer'), h('bdi', null, o.customer.name)), r(t('phone'), h('bdi', null, o.customer.phone)), o.type === 'delivery' && o.customer.address && h('p', null, o.customer.address)], h('hr'),
     o.items.map(i => [r(`${i.qty} × ${nm(i)}`, money(i.total)), h('small', null, describe(i))]), h('hr'),
     o.discount > 0 && [r(t('subtotal'), money(o.subtotal)), r(o.coupon ? [t('coupon'), ' ', h('bdi', null, o.coupon)] : t('discount'), money(-o.discount))], o.delivery_fee > 0 && r(t('delivery_fee'), money(o.delivery_fee)), r(h('b', null, t('total')), h('b', null, money(o.total))), o.tax > 0 && r(t('tax_included'), money(o.tax)), r(t('payment'), t('p_' + o.payment)),
     o.returned.length > 0 && [h('hr'), h('b', null, t('returned_items')), o.returned.map(i => r(`${i.qty} × ${nm(i)}`, money(-i.total)))],
-    got !== null && [r(t('received'), money(got)), r(t('change'), money(got - o.total))], o.status === 'refunded' && [h('hr'), r(h('b', null, t('refunded')), o.refund_note)], S.settings.receipt_note && [h('hr'), h('p', { class: 'c' }, S.settings.receipt_note)]),
+    got !== null && [r(t('received'), money(got)), r(t('change'), money(got - o.total))], o.status === 'refunded' && [h('hr'), r(h('b', null, t('refunded')), o.refund_note)], S.settings.receipt_note && [h('hr'), h('p', { class: 'c' }, S.settings.receipt_note)])],
     { cancel: t(fresh ? 'new_order' : 'close'), extra: btn(t('print'), () => print(), fresh ? 'primary' : '') });
 }
 
@@ -328,7 +369,7 @@ function receiptDialog(o, got, fresh) {
 const signed = v => h('span', { class: 'tag ' + (v === 0 ? 'good' : v > 0 ? 'warn' : 'bad') }, t(v === 0 ? 'balanced' : v > 0 ? 'over' : 'short'), v !== 0 && [' ', money(Math.abs(v))]);
 function closedCard(left) {
   const b = oneBranch();
-  return card(`${t('day_closed')} · ${nm(find(S.branches, b))}`, btn(t('open_day'), () => formDialog(t('open_day'), [{ k: 'opening', type: 'money', label: t('opening_cash'), value: left === null ? '' : left / 100, hint: left === null ? t('opening_hint') : [t('left_before'), ' ', money(left)] }], async v => { await api('shift/open', { branch_id: b, ...v }); await saved(false); }, { action: t('open_day') }), 'primary'), h('p', { class: 'hint' }, t('closed_hint')));
+  return h('section', { class: 'card hello' }, icon('shift'), h('h2', null, `${t('day_closed')} · ${nm(find(S.branches, b))}`), h('p', { class: 'hint' }, t('closed_hint')), btn(t('open_day'), () => formDialog(t('open_day'), [{ k: 'opening', type: 'money', label: t('opening_cash'), value: left === null ? '' : left / 100, hint: left === null ? t('opening_hint') : [t('left_before'), ' ', money(left)] }], async v => { await api('shift/open', { branch_id: b, ...v }); await saved(false); }, { action: t('open_day') }), 'primary'));
 }
 function shiftReceipt(s, cancel = 'close') {
   const r = (a, v, bold) => h('div', { class: 'r' }, h(bold ? 'b' : 'span', null, a), h(bold ? 'b' : 'span', null, money(v))), some = (k, v) => v !== 0 && r(t(k), v);
@@ -726,8 +767,8 @@ async function expensesView(tools) {
 }
 
 // ---- reports ----
-function columns(days) {
-  const [from, to] = dates(), by = new Map(days.map(d => [d.day, d])), all = [];
+function columns(days, from = dates()[0], to = dates()[1]) {
+  const by = new Map(days.map(d => [d.day, d])), all = [];
   for (let d = from; d <= to && all.length < 400; d = addDays(d, 1)) all.push(by.get(d) || { day: d, total: 0, orders: 0 });
   const narrow = innerWidth < 760, W = narrow ? 400 : 900, H = narrow ? 210 : 240, L = 58, B = 26, T = 22, max = Math.max(...all.map(d => d.total)) / 100, p = 10 ** Math.floor(Math.log10(max || 1)), top = [1, 2, 2.5, 5, 10].map(x => x * p).find(x => x >= max) || 1;
   const slot = (W - L) / all.length, w = Math.min(24, Math.max(1, slot - 2)), y = v => H - B - v / 100 / top * (H - B - T), rtl = lang === 'ar', every = Math.ceil(all.length / (narrow ? 4 : 10)), peak = all.reduce((a, d) => (d.total > a.total ? d : a));
@@ -735,7 +776,7 @@ function columns(days) {
   const svg = h('svg', { viewBox: `0 0 ${W} ${H}`, role: 'group', 'aria-label': t('daily_sales') }, [0, .5, 1].map(k => [h('line', { x1: L, x2: W, y1: y(k * top * 100), y2: y(k * top * 100), stroke: '#dfdae8' }), h('text', { x: L - 8, y: y(k * top * 100) + 4, 'text-anchor': 'end' }, n(k * top, 1))]),
     all.map((d, i) => {
       const cx = L + slot * (rtl ? all.length - 1 - i : i) + slot / 2, yy = y(d.total), hh = H - B - yy, r = Math.min(4, w / 2, hh);
-      const show = () => { tip.hidden = false; tip.style.left = cx / W * 100 + '%'; tip.style.transform = `translateX(${-cx / W * 100}%)`; tip.replaceChildren(dayName(d.day), ' · ', money(d.total), ` · ${n(d.orders)} ${t('invoices')}`); };
+      const show = () => { tip.hidden = false; tip.style.left = cx / W * 100 + '%'; tip.style.transform = `translateX(${-cx / W * 100}%)`; tip.replaceChildren(dayName(d.day), ' · ', money(d.total), ` · ${n(d.orders)} ${t('invoice_n')}`); };
       return h('g', { class: 'hit', tabindex: 0, role: 'img', 'aria-label': `${dayName(d.day)}: ${amount(d.total)} ${S.settings.currency}`, onmouseenter: show, onfocus: show, onmouseleave: () => { tip.hidden = true; }, onblur: () => { tip.hidden = true; } },
         h('rect', { x: cx - slot / 2, y: 0, width: slot, height: H, fill: 'transparent' }), hh > 0 && h('path', { class: 'bar', d: `M${cx - w / 2},${H - B}v${r - hh}q0,${-r} ${r},${-r}h${w - 2 * r}q${r},0 ${r},${r}v${hh - r}z` }),
         i % every === 0 && h('text', { x: Math.min(W - 26, cx), y: H - 7, 'text-anchor': 'middle' }, dayName(d.day)), d === peak && d.total > 0 && h('text', { x: Math.min(W - 30, cx), y: yy - 6, 'text-anchor': 'middle' }, amount(d.total)));
@@ -784,9 +825,36 @@ function productDialog(p) {
     return e;
   };
   sizes.append(...(p?.sizes.length ? p.sizes : [null]).map(sizeBox));
+  // A picture chosen here is sent after the item is saved.
+  let photo; const frame = h('div', { class: 'frame' }, p ? picture(p) : h('span', { class: 'pic' }, icon('photo')));
+  const pick = photoInput(false, async ([f]) => { try { photo = await shrink(f); frame.replaceChildren(h('span', { class: 'pic' }, photo.canvas)); drop.hidden = false; } catch (e) { toast(errText(e.message)); } });
+  const drop = btn(t('photo_remove'), () => { photo = { data: null }; frame.replaceChildren(p ? picture({ ...p, image: null }) : h('span', { class: 'pic' }, icon('photo'))); drop.hidden = true; }, 'danger', { hidden: !p?.image });
   const fields = [...nameFields(p), { k: 'category_id', type: 'select', num: true, label: t('category'), options: S.categories.map(c => [c.id, nm(c)]), value: p?.category_id }, { k: 'options', type: 'select', label: t('options'), options: ['full', 'sugar', 'none', 'prep'].map(x => [x, t('o_' + x)]), value: p?.options }, activeField(p)];
-  dialog(p ? nm(p) : t('drinks'), [h('div', { class: 'two' }, fields.map(field)), h('h2', null, t('sizes_prices')), sizes, h('div', null, btn(t('add_size'), () => sizes.append(sizeBox(null))))], { wide: true, action: t('save'), submit: async f => { await api('products', { id: p?.id, ...values(f, fields), sizes: [...sizes.children].map(e => e.read()) }); await saved(); }, after: d => {
+  dialog(p ? nm(p) : t('drinks'), [h('div', { class: 'photo' }, frame, h('div', null, h('div', { class: 'row wrap' }, h('label', { class: 'button' }, icon('photo'), t(p?.image ? 'photo_change' : 'photo_add'), pick), drop), h('p', { class: 'hint' }, t('photo_hint')))), h('div', { class: 'two' }, fields.map(field)), h('h2', null, t('sizes_prices')), sizes, h('div', null, btn(t('add_size'), () => sizes.append(sizeBox(null))))], { wide: true, action: t('save'), submit: async f => { const { id } = await api('products', { id: p?.id, ...values(f, fields), sizes: [...sizes.children].map(e => e.read()) }); if (photo) await api('products/image', { id, image: photo.data }); await saved(); }, after: d => {
     const kind = d.querySelector('[name=options]'), show = () => d.classList.toggle('prep', kind.value === 'prep'); kind.addEventListener('change', show); show();
+  } });
+}
+const photoInput = (multiple, use) => h('input', { type: 'file', accept: 'image/*', multiple, class: 'file', onchange: e => { const list = [...e.target.files]; e.target.value = ''; if (list.length) use(list); } });
+// Phone photos are several megabytes: cut to a square and shrink here, so the cashier screen stays fast.
+async function shrink(file) {
+  let bmp; try { bmp = await createImageBitmap(file); } catch { throw new Error('image_unreadable'); }
+  const canvas = h('canvas', { width: 480, height: 480 }), x = canvas.getContext('2d'), side = Math.min(bmp.width, bmp.height);
+  x.fillStyle = '#fff'; x.fillRect(0, 0, 480, 480); x.imageSmoothingQuality = 'high'; x.drawImage(bmp, (bmp.width - side) / 2, (bmp.height - side) / 2, side, side, 0, 0, 480, 480); bmp.close();
+  for (const quality of [.84, .7, .5, .3]) { const blob = await new Promise(r => canvas.toBlob(r, 'image/jpeg', quality)); if (blob && blob.size < 140_000) return { canvas, data: await base64(blob) }; }
+  throw new Error('image_unreadable');
+}
+// Many photos at once: each file is matched to the item it is named after, and the owner checks before saving.
+async function photosDialog(files) {
+  const key = x => plain(x).replace(/[-_.]+/g, ' ').replace(/\s*\(\d+\)\s*$/, '').replace(/\s+/g, ' ').trim(), rows = [];
+  toast(t('photos_reading'));
+  for (const f of files) {
+    const name = key(f.name.replace(/\.[^.]+$/, '')), pic = await shrink(f).catch(() => null);
+    const hits = S.products.filter(p => [p.name_en, p.name_ar].some(x => key(x) === name) || ['en', 'ar'].some(l => key(`${find(S.categories, p.category_id)?.['name_' + l]} ${p['name_' + l]}`) === name));
+    rows.push({ f, pic, select: h('select', { 'aria-label': f.name, disabled: !pic }, h('option', { value: '' }, t('photo_skip')), hits.length > 1 && h('option', { value: hits.map(p => p.id), selected: true }, `${nm(hits[0])} · ${hits.map(p => catOf(p.id)).join('، ')}`), S.products.map(p => h('option', { value: p.id, selected: hits.length === 1 && p === hits[0] }, `${nm(p)} · ${catOf(p.id)}`))) });
+  }
+  dialog(t('photos_check'), [h('p', { class: 'hint' }, t('photos_check_hint')), rows.map(r => h('div', { class: 'photo row' }, h('span', { class: 'pic' }, r.pic ? r.pic.canvas : icon('alert')), h('div', null, h('bdi', { class: 'hint' }, r.f.name), r.pic ? r.select : errorBox(new Error('image_unreadable')))))], { action: t('save'), submit: async () => {
+    for (const r of rows.filter(x => x.pic)) for (const id of r.select.value.split(',').filter(Boolean)) await api('products/image', { id: Number(id), image: r.pic.data });
+    await saved();
   } });
 }
 const catalogDialog = (path, title, fields) => x => formDialog(title, fields(x), async v => { await api(path, { id: x?.id, ...v }); await saved(); });
@@ -802,8 +870,8 @@ async function menuView() {
   const top = catalogDialog('toppings', t('toppings'), x => [...nameFields(x), { k: 'price', type: 'money', label: t('price'), value: x ? x.price / 100 : '' }, { k: 'ingredient_id', type: 'select', num: true, optional: true, label: t('ingredient'), options: [['', t('none')], ...ingredientOptions(x?.ingredient_id)], value: x?.ingredient_id }, { k: 'qty', type: 'number', label: t('amount_used'), value: x?.qty ?? 0 }, { k: 'std_cost', type: 'money', optional: true, label: t('std_cost'), value: x?.std_cost == null ? '' : x.std_cost / 100 }, activeField(x)]);
   const edit = f => x => btn(t('edit'), () => f(x), 'small');
   const drinks = h('div');
-  drinks.append(table([t('drinks'), t('category'), t('price'), t('status'), { end: t('action') }], S.products.map(p => ({ off: !p.active, cells: [nm(p), nm(find(S.categories, p.category_id)), h('div', { class: 'prices' }, p.sizes.map(s => h('span', null, nm(s), ' ', h('b', { class: 'num' }, amount(s.price)), s.recipe.length ? h('small', { class: 'sub' }, t('recipe')) : h('small', { class: 'sub' + (s.std_cost == null || s.std_cost > s.price ? ' bad' : '') }, s.std_cost == null ? t('no_cost') : `${t('cost_short')} ${amount(s.std_cost)}`)))), activeTag(p), edit(productDialog)(p)] })), t('no_menu')));
-  return [card(t('drinks'), [S.products.length > 0 && filterRows(drinks), S.categories.length > 0 && btn(t('add'), () => productDialog(), 'primary')], drinks),
+  drinks.append(table([t('drinks'), t('category'), t('price'), t('status'), { end: t('action') }], S.products.map(p => ({ off: !p.active, cells: [h('div', { class: 'item' }, picture(p), h('b', null, nm(p))), nm(find(S.categories, p.category_id)), h('div', { class: 'prices' }, p.sizes.map(s => h('span', null, nm(s), ' ', h('b', { class: 'num' }, amount(s.price)), s.recipe.length ? h('small', { class: 'sub' }, t('recipe')) : h('small', { class: 'sub' + (s.std_cost == null || s.std_cost > s.price ? ' bad' : '') }, s.std_cost == null ? t('no_cost') : `${t('cost_short')} ${amount(s.std_cost)}`)))), activeTag(p), edit(productDialog)(p)] })), t('no_menu')));
+  return [card(t('drinks'), [S.products.length > 0 && filterRows(drinks), S.products.length > 0 && h('label', { class: 'button' }, icon('photo'), t('photos_many'), photoInput(true, photosDialog)), S.categories.length > 0 && btn(t('add'), () => productDialog(), 'primary')], S.products.length > 0 && h('p', { class: 'hint gap' }, `${t('photos_have')}: ${n(S.products.filter(p => p.image).length)} / ${n(S.products.filter(p => p.active && p.options !== 'prep').length)}. ${t('photos_names')}`), drinks),
     h('div', { class: 'halves' }, card(t('categories'), btn(t('add'), () => cat()), table([t('name'), t('status'), { end: t('action') }], S.categories.map(c => [nm(c), activeTag(c), edit(cat)(c)]), '—')),
       card(t('toppings'), btn(t('add'), () => top()), table([t('name'), t('price'), t('status'), { end: t('action') }], S.toppings.map(x => [nm(x), money(x.price), activeTag(x), edit(top)(x)]), '—'))),
     card(t('coupons'), btn(t('add'), () => couponDialog()), h('p', { class: 'hint' }, t('coupons_hint')), table([t('coupon_code'), t('type'), { end: t('coupon_value') }, t('coupon_category'), t('valid'), { end: t('uses') }, { end: t('given') }, t('status'), { end: t('action') }], coupons.map(c => [h('bdi', null, c.code), t('c_' + c.kind), couponValue(c), c.category_id ? nm(find(S.categories, c.category_id)) : t('all'), c.from_day || c.to_day ? `${c.from_day ? dayName(c.from_day) : '…'} – ${c.to_day ? dayName(c.to_day) : '…'}` : t('always'), h('bdi', null, `${n(c.uses)}${c.max_uses ? ' / ' + n(c.max_uses) : ''}`), money(c.given), activeTag(c), btn(t('edit'), () => couponDialog(c), 'small')]), t('no_coupons'))),

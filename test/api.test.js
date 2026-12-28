@@ -34,6 +34,7 @@ $('sp').innerHTML=tb(['المورد','الرصيد'],[['Sam',120.5],["Al's",10],
 $('ap').innerHTML=tb(['التطبيق','القيمة'],[['Fast','20%'],['Fix','1 (ثابتة)']]);
 </script>`;
 
+const PHOTO = Buffer.concat([Buffer.from([255, 216, 255, 224]), Buffer.alloc(200, 7)]).toString('base64'); // starts like a JPEG
 async function shop() {
   const app = createApp({ setupCode: 'code' });
   await new Promise(r => app.server.listen(0, '127.0.0.1', r));
@@ -662,6 +663,7 @@ test('backup: only the owner gets it, and a new server is filled from it once', 
   const s = await shop(), fresh = createApp({ setupCode: 'new+code/=' }); t.after(s.stop);
   await new Promise(r => fresh.server.listen(0, '127.0.0.1', r)); t.after(() => { fresh.server.closeAllConnections(); fresh.server.close(); });
   await s.cashier('orders', sale(s)); await s.owner('customers', { name: 'C', phone: '01000000000' });
+  await s.owner('products/image', { id: s.boot.products[0].id, image: PHOTO });
   const login = async (base, username) => (await fetch(base + '/api/login', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ username, password: 'password1' }) })).headers.get('set-cookie').split(';')[0];
   const get = async who => fetch(s.base + '/api/backup', { headers: { cookie: await login(s.base, who) } });
   assert.equal((await fetch(s.base + '/api/backup')).status, 401);
@@ -683,6 +685,41 @@ test('backup: only the owner gets it, and a new server is filled from it once', 
   const cookie = await login(base, 'owner'), accounts = () => fresh.db.prepare('SELECT COUNT(*) AS n FROM accounts').get().n, before = accounts();
   assert.equal((await fetch(base + '/api/branches', { method: 'POST', headers: { 'content-type': 'application/json', cookie }, body: JSON.stringify({ name_en: 'N', name_ar: 'N' }) })).status, 200);
   assert.equal(accounts(), before + 1);
+});
+
+test('item photos: only the owner changes them, only real pictures are kept', async t => {
+  const s = await shop(); t.after(s.stop);
+  const id = s.boot.products[0].id, image = async () => (await s.cashier('bootstrap')).products.find(p => p.id === id).image;
+  for (const who of [s.manager, s.cashier]) assert.equal((await who('products/image', { id, image: PHOTO })).status, 403);
+  for (const bad of ['', 'x', 5, undefined, Buffer.from('<svg onload="x"/>'.repeat(20)).toString('base64'), Buffer.concat([Buffer.from([255, 216, 255]), Buffer.alloc(150_000)]).toString('base64')]) assert.equal((await s.owner('products/image', { id, image: bad })).status, 400 + 13 * (bad?.length > 200_000));
+  assert.equal((await s.owner('products/image', { id: 999, image: PHOTO })).status, 404);
+  assert.equal(await image(), null);
+  const { version } = await s.owner('products/image', { id, image: PHOTO });
+  assert.equal(await image(), version);
+  assert.ok((await s.owner('products/image', { id, image: PHOTO })).version > version); // a new address, so no old picture stays on a tablet
+  const cookie = (await fetch(s.base + '/api/login', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ username: 'cashier', password: 'password1' }) })).headers.get('set-cookie').split(';')[0], url = `${s.base}/api/products/image?id=${id}`;
+  assert.equal((await fetch(url)).status, 401);
+  const r = await fetch(url, { headers: { cookie } });
+  assert.deepEqual([r.headers.get('content-type'), r.headers.get('content-disposition'), Buffer.from(await r.arrayBuffer()).toString('base64')], ['image/jpeg', null, PHOTO]);
+  await s.owner('products/image', { id, image: null });
+  assert.equal(await image(), null);
+  assert.equal((await fetch(url, { headers: { cookie } })).status, 404);
+});
+
+test('home overview and most ordered: right totals, own branch only', async t => {
+  const s = await shop(); t.after(s.stop);
+  const o = await s.cashier('orders', sale(s)), gone = await s.cashier('orders', sale(s));
+  await s.owner('orders/refund', { id: gone.id, note: 'x', restock: false });
+  const all = await s.owner('overview'), mine = await s.manager('overview');
+  assert.deepEqual(all.days, [{ day: s.day, total: o.total, orders: 1 }]);
+  assert.deepEqual(all.branches.map(b => [b.branch_id, b.total, b.orders, !!b.open]), [[1, o.total, 1, true], [2, 0, 0, true]]);
+  assert.deepEqual(mine.branches.map(b => b.branch_id), [1]);
+  assert.deepEqual(all.products, [{ product_id: s.boot.products[0].id, qty: 2 }]);
+  assert.equal((await s.owner('overview?branch=2')).days.length, 0);
+  assert.equal((await s.manager('overview?branch=2')).status, 403);
+  assert.equal((await s.cashier('overview')).status, 403);
+  assert.deepEqual((await s.cashier('popular')).rows, [s.boot.products[0].id]);
+  assert.equal((await s.cashier('popular?branch=2')).status, 403);
 });
 
 test('daily backup: one a day, the last 14 kept', () => {
