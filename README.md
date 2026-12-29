@@ -34,6 +34,7 @@ Never add a real copy file or sheet to this repository.
 | `HTTPS=1` | Set when the site is behind an HTTPS web server: sign-in cookies are sent only over HTTPS and visitor addresses are read from `X-Forwarded-For` |
 | `DB_FILE` | Database file, default `data/tlab.db` |
 | `SETUP_CODE` | The setup code. Without it a new one is made at each start |
+| `ANTHROPIC_API_KEY` | Turns on **Ask Claude**. Without it the chat stays off |
 
 ## Run it online
 
@@ -74,9 +75,22 @@ Photos are cut to a square and shrunk in the browser, kept in the database, and 
 
 ## Reports
 
-**Reports** has a summary and seven detailed reports: branches, items (by item, size, category or topping), shifts, cashiers, day by day, busy hours, and ingredient movement. Each works for any period and branch, sorts by any column, and can be printed or downloaded for Excel. Managers see only their own branch.
+**Reports** has a summary, an advanced search, costs, and seven detailed reports: branches, items (by item, size, category or topping), shifts, cashiers, day by day, busy hours, and ingredient movement. Each works for any period and branch, sorts by any column, and can be printed or downloaded for Excel. Managers see only their own branch.
 
 Sales brought from Easacc are one total per day and branch, so they appear in the branch and day reports only. Item, shift, cashier and hour reports start with the first sale made in this system.
+
+**Advanced search** answers questions such as how much Hot Chocolate was sold. It filters by item, category, topping, payment, order type, app, cashier, status, weekday, hours, invoice total and invoice number. English item names can also be typed in Arabic letters. Item sales are after each item's share of the invoice discount.
+
+**Costs** shows where the money goes and the cost and margin of each item at today's ingredient costs, and lists items that have no cost yet.
+
+## Ask Claude
+
+Owners and managers can ask about the shop's numbers in a chat. It is off until the owner adds a key:
+
+1. Create an account at platform.claude.com, add credit, and create an API key. Use is billed there, separately from a Claude subscription, and a spending limit can be set there.
+2. In Render, open the service's **Environment** page and add `ANTHROPIC_API_KEY`. Save after closing time, because the system restarts. Never put the key in the code or in a message.
+
+The assistant only reads reports, with the same limits as the person asking, so a manager gets their own branch only. Questions, item, branch and staff names, and the figures needed for an answer are sent to Anthropic. The model used needs the account's standard 30-day data retention. Customer names and phone numbers are never sent. A chat is kept in memory for two hours and is lost at a restart. The shop can ask 200 questions a day.
 
 ## How the numbers work
 

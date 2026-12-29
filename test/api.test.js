@@ -35,8 +35,8 @@ $('ap').innerHTML=tb(['التطبيق','القيمة'],[['Fast','20%'],['Fix','1
 </script>`;
 
 const PHOTO = Buffer.concat([Buffer.from([255, 216, 255, 224]), Buffer.alloc(200, 7)]).toString('base64'); // starts like a JPEG
-async function shop() {
-  const app = createApp({ setupCode: 'code' });
+async function shop(options) {
+  const app = createApp({ setupCode: 'code', ...options });
   await new Promise(r => app.server.listen(0, '127.0.0.1', r));
   const base = `http://127.0.0.1:${app.server.address().port}`;
   const client = () => {
@@ -833,4 +833,97 @@ test('a database from the first version is upgraded without losing orders', () =
       db.close();
     }
   } finally { rmSync(dir, { recursive: true }); }
+});
+
+test('search: filters agree with the reports, and costs come from the recipes', async t => {
+  const s = await shop(); t.after(s.stop);
+  const add = (l, k) => l.reduce((a, r) => a + (r[k] || 0), 0), find = (q = '', who = s.owner) => who(`search?from=${s.day}&to=${s.day}${q}`);
+  await s.owner('settings', { ...s.boot.settings, tax_rate: 0, day_start_hour: 0, delivery_fees: '20' });
+  const [p, p2] = s.boot.products, other = p2.sizes[0].id, line = (size_id, qty, toppings = []) => ({ size_id, sugar: 50, ice: 'less', qty, toppings });
+  const first = await s.owner('orders', sale(s, { discount: 700, items: [line(s.size.id, 3, [1]), line(other, 1)] }));
+  await s.owner('orders', sale(s, { branch_id: 2, payment: 'card', type: 'delivery', delivery_fee: 2000, items: [line(s.size.id, 1)] }));
+  await s.cashier('orders', sale(s, { payment: 'wallet', items: [line(other, 2)] }));
+  const gone = await s.cashier('orders', sale(s, { items: [line(s.size.id, 5)] }));
+  await s.owner('orders/refund', { id: gone.id, note: 'x', restock: false });
+  const whole = await report(s), every = await find();
+  assert.deepEqual([every.totals.total, every.totals.orders, every.totals.qty], [whole.sales, whole.orders, 7]);
+  for (const k of ['sold', 'branches', 'days', 'hours', 'payments']) assert.ok(Math.abs(add(every[k], 'net') - (whole.sales - 2000)) < 0.01, k);
+  const item = await find('&product=' + p.id);
+  assert.deepEqual([item.totals.qty, item.totals.orders, item.sold.every(x => x.product_id === p.id), item.invoices.length], [4, 2, true, 2]);
+  assert.deepEqual(item.branches.map(x => [x.branch_id, x.qty]).sort(), [[1, 3], [2, 1]]);
+  const qty = async q => (await find(q)).totals.qty;
+  assert.deepEqual([await qty(`&product=${p.id},${p2.id}`), await qty('&topping=1'), await qty('&payment=wallet'), await qty('&type=delivery'), await qty('&branch=2'), await qty('&status=refunded'), await qty('&discounted=1'), await qty('&number=1&branch=1'), await qty(`&min=${first.total}&max=${first.total}`)], [7, 3, 2, 1, 1, 5, 4, 4, 4]);
+  assert.equal(await qty('&cashier=' + (await s.cashier('bootstrap')).user.id), 2);
+  s.app.db.exec("UPDATE orders SET at='2026-01-05T22:30:00.000Z' WHERE branch_id=2; UPDATE orders SET at='2026-01-05T12:30:00.000Z' WHERE branch_id=1"); // 00:30 and 14:30 in Cairo
+  assert.deepEqual([await qty('&hour_from=22&hour_to=2'), await qty('&hour_from=14&hour_to=15'), await qty('&hour_from=15'), await qty('&hour_to=1')], [1, 6, 0, 1]);
+  const wd = new Date(s.day).getUTCDay();
+  assert.deepEqual([await qty('&weekday=' + wd), await qty('&weekday=' + (wd + 1) % 7)], [7, 0]);
+  assert.equal((await find('&payment=x')).error, 'invalid_choice');
+  assert.equal((await find('&product=1;2')).error, 'invalid_number');
+  assert.deepEqual((await find('', s.manager)).branches.map(x => x.branch_id), [1]);
+  assert.equal((await find('&branch=2', s.manager)).status, 403);
+  assert.equal((await find('', s.cashier)).status, 403);
+
+  const costs = async (q = '&branch=1') => (await s.owner(`reports?kind=costs&from=${s.day}&to=${s.day}${q}`)).data, one = d => d.items.find(x => x.id === s.size.id);
+  assert.equal(one(await costs()).cost, null); // nothing bought yet
+  await s.owner('purchases', { branch_id: 1, supplier_id: s.supplier_id, day: s.day, paid: 0, items: s.boot.ingredients.map(i => ({ ingredient_id: i.id, qty: 10000, cost: 50000 })) });
+  const d = await costs(), x = one(d), avg = Object.fromEntries((await s.owner('stock?branch=1')).items.map(i => [i.id, i.avg_cost]));
+  assert.equal(x.cost, Math.round(s.size.recipe.reduce((a, r) => a + r.qty * avg[r.ingredient_id], 0)));
+  assert.deepEqual([x.cost > 0, x.qty, x.spent >= x.cost * 3 - 2, d.totals.net], [true, 3, true, (await s.owner(`report?from=${s.day}&to=${s.day}&branch=1`)).net]);
+  assert.deepEqual(d.suppliers.map(y => [y.n, y.total]), [[1, 50000 * s.boot.ingredients.length]]);
+});
+
+test('assistant: reads as the person who asks, keeps the chat whole, and says why when it cannot', async t => {
+  const http = await import('node:http'), seen = []; let next = [];
+  const claude = http.createServer(async (q, r) => { let b = ''; for await (const x of q) b += x; seen.push({ key: q.headers['x-api-key'], ...JSON.parse(b) }); const [code, body] = next.shift(); r.writeHead(code, { 'content-type': 'application/json' }).end(JSON.stringify(body)); });
+  await new Promise(r => claude.listen(0, '127.0.0.1', r)); t.after(() => { claude.closeAllConnections(); claude.close(); });
+  const s = await shop({ aiKey: 'test-key', aiUrl: `http://127.0.0.1:${claude.address().port}` }); t.after(s.stop);
+  await s.owner('orders', sale(s)); await s.owner('orders', sale(s, { branch_id: 2 }));
+  const say = text => [200, { stop_reason: 'end_turn', content: [{ type: 'thinking', thinking: '', signature: 'z' }, { type: 'text', text }] }];
+  const use = (...calls) => [200, { stop_reason: 'tool_use', content: [{ type: 'thinking', thinking: '', signature: 'y' }, ...calls.map(([name, input], i) => ({ type: 'tool_use', id: 't' + i, name, input }))] }];
+  const P = { from: s.day, to: s.day }, results = () => seen.at(-1).messages.at(-1).content.map(x => (x.is_error ? 'error ' + x.content : JSON.parse(x.content)));
+  const kinds = ['summary', 'branches', 'days', 'shifts', 'cashiers', 'costs', 'stock_movement'];
+
+  next = [use(...kinds.map(kind => ['report', { kind, ...P }]), ['search_sales', { ...P, product_ids: [s.boot.products[0].id], list_invoices: true }], ['stock_now', {}], ['stock_now', { branch_id: 1 }]), say('تمام')];
+  const a = await s.owner('assistant', { question: 'المبيعات؟' });
+  assert.deepEqual([a.status, a.answer, seen.length, seen[0].key], [200, 'تمام', 2, 'test-key']);
+  const all = results(), total = (await report(s)).sales / 100;
+  assert.ok(all.every(x => typeof x !== 'string'), JSON.stringify(all.filter(x => typeof x === 'string')));
+  assert.deepEqual([all[0].sales, all[1].reduce((v, x) => v + x.sales, 0), all[2].length, all[7].invoices, all[7].latest.length], [total, total, 2, 2, 2]);
+  assert.ok(!seen[0].system.includes('test-key') && seen[0].system.includes(s.boot.products[0].name_en));
+
+  next = [say('b')];
+  const b = await s.owner('assistant', { id: a.id, question: 'and?' });
+  assert.equal(b.id, a.id);
+  assert.deepEqual(seen.at(-1).messages.slice(0, 3), seen[1].messages); // earlier turns go back exactly as they were
+  assert.equal(seen.at(-1).system, seen[0].system);
+
+  // A manager gets only their branch, whatever Claude asks for, and cannot join someone else's chat.
+  next = [use(['report', { kind: 'branches', ...P }], ['search_sales', { ...P, branch_id: 2 }], ['stock_now', { branch_id: 2 }], ['report', { kind: 'users', ...P }], ['nope', {}]), say('c')];
+  const c = await s.manager('assistant', { id: a.id, question: 'x' });
+  assert.notEqual(c.id, a.id);
+  assert.deepEqual([results()[0].length, ...results().slice(1)], [1, 'error forbidden', 'error forbidden', 'error invalid_choice', 'error unknown tool']);
+  assert.equal((await s.manager('assistant', { question: 'x', branch_id: 2 })).status, 403);
+  assert.equal((await s.cashier('assistant', { question: 'x' })).status, 403);
+  assert.equal((await s.owner('assistant', { question: '' })).error, 'invalid_text');
+  assert.equal((await s.cashier('bootstrap')).assistant, undefined);
+
+  const was = console.error; console.error = () => { }; t.after(() => { console.error = was; });
+  for (const [reply, code] of [[[[401, { error: { type: 'authentication_error' } }]], 'ai_key'], [[[402, {}]], 'ai_credit'], [[[529, {}], [529, {}]], 'ai_busy'], [[[400, {}]], 'ai_failed'], [[[200, { stop_reason: 'refusal', content: [] }]], 'ai_refused']]) { next = reply; assert.equal((await s.owner('assistant', { id: a.id, question: 'bad' })).error, code); }
+  next = [[529, {}], say('d')];
+  assert.equal((await s.owner('assistant', { id: a.id, question: 'again' })).answer, 'd');
+  assert.ok(!JSON.stringify(seen.at(-1).messages).includes('bad')); // failed questions are not kept
+  next = [[200, { stop_reason: 'end_turn', content: [{ type: 'thinking', thinking: '', signature: 'q' }, { type: 'text', text: 'one ' }, { type: 'tool_use', id: 'old', name: 'nope', input: {} }, { type: 'fallback' }, { type: 'text', text: 'two' }] }], say('e')];
+  assert.equal((await s.owner('assistant', { id: a.id, question: 'f' })).answer, 'one two');
+  await s.owner('assistant', { id: a.id, question: 'g' });
+  assert.deepEqual(seen.at(-1).messages.at(-2).content.map(x => x.type), ['text', 'fallback', 'text']);
+
+  const off = await shop(); t.after(off.stop);
+  assert.deepEqual([(await off.owner('bootstrap')).assistant, (await off.owner('assistant', { question: 'x' })).error], [false, 'ai_off']);
+});
+
+test('item search understands English names typed in Arabic letters', async () => {
+  const { soundsLike } = await import('../public/sounds.js');
+  for (const [typed, name] of [['هوت شوكليت', 'Hot Chocolate'], ['هوت شوكلت', 'Hot Chocolate'], ['ماتشا', 'Matcha Latte'], ['مانجو كوكونت', 'Mango Coconut'], ['ستروبيري', 'Strawberry Popping Boba'], ['باشون فروت', 'Passion Fruit'], ['كراميل', 'Caramel Macchiato'], ['تارو', 'Hot Taro'], ['ايس كرك', 'Ice Karak Tea'], ['لاتيه', 'Spanish Latte'], ['بلوبيري', 'Blueberry']]) assert.ok(soundsLike(typed, name), typed + ' ' + name);
+  for (const [typed, name] of [['هوت شوكليت', 'Hot Taro'], ['تي', 'Hot Taro'], ['مانجو', 'Milk Tea'], ['hot', 'Hot Taro'], ['ا', 'Hot Taro']]) assert.ok(!soundsLike(typed, name), typed + ' ' + name);
 });

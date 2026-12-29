@@ -24,3 +24,5 @@ services:
         value: /var/data/tlab.db
       - key: SETUP_CODE # typed once, to create the owner account or bring a backup
         generateValue: true
+      - key: ANTHROPIC_API_KEY # turns on "Ask Claude"; leave it out to keep the chat off
+        sync: false
