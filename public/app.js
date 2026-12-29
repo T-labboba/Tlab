@@ -58,9 +58,9 @@ const errorBox = e => h('p', { class: 'err', role: 'alert' }, errText(e.message)
 
 function table(heads, rows, empty) {
   if (!rows.length) return h('p', { class: 'empty' }, empty);
-  const end = x => (typeof x === 'object' && x.end ? 'end' : null), label = x => (typeof x === 'object' ? x.end : x);
+  const end = x => (typeof x === 'object' && x.end ? 'end' : null), label = x => x.end ?? x;
   return h('div', { class: 'scroll' }, h('table', null, h('thead', null, h('tr', null, heads.map(x => h('th', { class: end(x), scope: 'col' }, label(x))))),
-    h('tbody', null, rows.map(r => h('tr', { class: r.off ? 'off' : null }, (r.cells || r).map((c, i) => h('td', { class: end(heads[i]) }, c)))))));
+    h('tbody', null, rows.map(r => h('tr', { class: r.off ? 'off' : r.kind }, (r.cells || r).map((c, i) => h('td', { class: end(heads[i]) }, c)))))));
 }
 const card = (title, actions, ...body) => h('section', { class: 'card' }, h('header', null, h('h2', null, title), actions), body);
 const plain = s => String(s).toLowerCase().normalize('NFKD').replace(/[\u064b-\u065f\u0300-\u036f\u0654]/g, '').replace(/ة/g, 'ه').replace(/ى/g, 'ي');
@@ -181,7 +181,7 @@ const allowed = v => VIEWS[v] && RANK[S.user.role] >= RANK[VIEWS[v][1]] && (v !=
 let view, renderId = 0;
 async function render() {
   if (!S) return;
-  const v = location.hash.slice(1);
+  const v = location.hash.slice(1).split('/')[0];
   view = allowed(v) ? v : S.user.role === 'cashier' ? 'pos' : 'home';
   if (view !== 'customers') customer = null;
   const id = ++renderId, body = h('div', null, h('p', { class: 'empty' }, t('loading')));
@@ -197,7 +197,7 @@ async function render() {
     h('nav', { class: 'tabs', 'aria-label': t('menu_word') }, TABS[S.user.role].map(navLink), btn([icon('more'), h('span', null, t('more'))], moreDialog, TABS[S.user.role].includes(view) ? '' : 'on')),
     h('main', { class: 'v-' + view }, h('div', { class: 'top' }, h('h1', null, t(view)), tools, pickBranch), body)));
   root.querySelector('.side [aria-current]')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
-  try { const out = await VIEWS[view][0](tools); if (id === renderId) body.replaceChildren(...[out].flat().filter(Boolean)); }
+  try { const out = await VIEWS[view][0](tools); if (id === renderId) { body.replaceChildren(...[out].flat().filter(Boolean)); body.querySelector('.rtabs [aria-current]')?.scrollIntoView({ block: 'nearest', inline: 'center' }); } }
   catch (e) { if (id === renderId && S) body.replaceChildren(errorBox(e), btn(t('retry'), render)); if (!errKnown(e)) console.error(e); }
 }
 const navLink = k => h('a', { href: '#' + k, 'aria-current': k === view ? 'page' : null }, icon(k), h('span', null, t(k)));
@@ -784,11 +784,11 @@ function columns(days, from = dates()[0], to = dates()[1]) {
   return [h('div', { class: 'chart' }, svg, tip), h('details', null, h('summary', null, t('show_table')), table([t('day'), { end: t('invoices') }, { end: t('sales') }], all.map(d => [d.day, n(d.orders), money(d.total)]), ''))];
 }
 const barTable = (title, rows, label) => { const max = Math.max(...rows.map(r => r.total)); return card(title, null, table([title, { end: t('invoices') }, { end: t('sales') }], rows.map(r => [[label(r), h('span', { class: 'hb', 'width%': r.total / max * 100 })], n(r.orders), money(r.total)]), t('no_sales'))); };
-function csv(r) {
+const summaryRows = r => { const m = v => (v / 100).toFixed(2); return [[t('day'), t('invoices'), `${t('sales')} (${S.settings.currency})`], ...r.days.map(d => [d.day, d.orders, m(d.total)]), [], [t('best_sellers'), t('sold'), t('before_discount')], ...r.products.map(p => [nm(p), p.qty, m(p.total)]), [], [t('profit_loss')], ...statement(r).map(([a, b]) => [a, '', m(b)])]; };
+function download(name, rows) {
   const cell = v => { const s = String(v); return /^[=+\-@\t]/.test(s) && isNaN(s) ? `"'${s.replaceAll('"', '""')}"` : `"${s.replaceAll('"', '""')}"`; };
-  const m = v => (v / 100).toFixed(2), rows = [[t('day'), t('invoices'), `${t('sales')} (${S.settings.currency})`], ...r.days.map(d => [d.day, d.orders, m(d.total)]), [], [t('best_sellers'), t('sold'), t('before_discount')], ...r.products.map(p => [nm(p), p.qty, m(p.total)]), [], [t('profit_loss')], ...statement(r).map(([a, b]) => [a, '', m(b)])];
   const url = URL.createObjectURL(new Blob(['\ufeff' + rows.map(x => x.map(cell).join(',')).join('\r\n')], { type: 'text/csv' }));
-  h('a', { href: url, download: `tlab-${dates().join('-to-')}.csv` }).click(); setTimeout(() => URL.revokeObjectURL(url), 1000);
+  h('a', { href: url, download: name + '.csv' }).click(); setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 const statement = r => [[t('sales'), r.sales], [t('sales_tax'), -r.tax], [t('net_sales'), r.net, 1], [t('cogs'), -r.cogs], ...(r.prep ? [[t('prep_cost'), -r.prep]] : []), [t('gross_profit'), r.gross_profit, 1], [t('app_fees'), -r.app_fees], [t('losses'), -r.losses], ...(r.cash_diff ? [[t('cash_diff'), r.cash_diff]] : []), ...(r.bank_fees ? [[t('bank_fees'), -r.bank_fees]] : []), ...r.expenses.map(e => [t('x_' + e.category), -e.total]), [t('net_profit'), r.profit, 1]].map(([a, b, c]) => [a, b || 0, c]);
 function importedCard(rows) {
@@ -797,13 +797,44 @@ function importedCard(rows) {
   return card(`${t('imported_card')} · ${dayName(a)} – ${dayName(b)}`, dates().join() !== [a, b].join() && btn(t('show_period'), () => { period = [a, b]; render(); scrollTo(0, 0); }),
     table([t('branch'), ...['sales', 'p_cash', 'p_card', 'p_credit_old', 'discount', 'invoices', 'avg_order'].map(k => ({ end: t(k) }))], [...rows.map(r => cells(nm(find(S.branches, r.branch_id)), r)), ...(rows.length > 1 ? [cells(h('b', null, t('total')), all)] : [])], ''));
 }
+// ---- reports ----
+// Every table: totals, sort by any column, search, and the same rows in the downloaded file.
+// A column is [label, kind, value, options]; kind is text, n, money, share or diff. `show` draws the cell, `sum: false` leaves the total empty.
+function sheet(files, title, cols, rows, { sort = cols.findIndex(c => c[1] !== 'text'), up = false, search, actions, note, empty = t('no_sales') } = {}) {
+  let q = '', all = false;
+  const box = h('div'), nums = ['n', 'money', 'diff'], draw = { n: v => n(v), money, share: v => n(v * 100, 1) + '%', diff: signed, text: v => v };
+  const shown = () => { const f = cols[sort]?.[2], list = q ? rows.filter(r => match(q, ...cols.filter(c => c[1] === 'text').map(c => String(c[2](r))))) : [...rows]; return f ? list.sort((a, b) => { const x = f(a), y = f(b); return (typeof x === 'string' ? x.localeCompare(y, lang) : (x ?? -Infinity) - (y ?? -Infinity)) * (up ? 1 : -1); }) : list; };
+  const total = (list, c) => (c[3]?.sum === false || !nums.includes(c[1]) ? null : c[3]?.sum ? c[3].sum(list) : list.reduce((a, r) => a + (c[2](r) || 0), 0));
+  const cell = (c, v) => (v == null ? '' : v === 0 && c[1] !== 'diff' ? '–' : draw[c[1]](v));
+  const show = () => {
+    const list = shown(), heads = cols.map((c, i) => { const b = h('button', { type: 'button', class: 'by', 'aria-pressed': String(i === sort), onclick: () => { up = i === sort ? !up : c[1] === 'text'; sort = i; show(); } }, c[0], i === sort && (up ? ' ▲' : ' ▼')); return c[1] === 'text' ? b : { end: b }; });
+    box.replaceChildren(...[table(heads, [...list.map((r, i) => ({ kind: i < 25 || all ? null : 'rest', cells: cols.map(c => (c[3]?.show ? c[3].show(r) : cell(c, c[2](r)))) })), ...(list.length > 1 ? [{ kind: 'tot', cells: cols.map((c, i) => (i ? cell(c, total(list, c)) : t('total'))) }] : [])], q ? t('no_match') : empty), !all && list.length > 25 && btn(`${t('show_all')} (${n(list.length)})`, () => { all = true; show(); }, 'small')].filter(Boolean));
+  };
+  show();
+  files.push(() => { const list = shown(), named = cols.filter(c => c[0]), raw = (c, v) => (v == null ? '' : c[1] === 'money' || c[1] === 'diff' ? (v / 100).toFixed(2) : c[1] === 'share' ? (v * 100).toFixed(1) + '%' : v); return [[title], named.map(c => c[0] + (c[1] === 'money' || c[1] === 'diff' ? ` (${S.settings.currency})` : '')), ...list.map(r => named.map(c => raw(c, c[2](r)))), ...(list.length > 1 ? [named.map((c, i) => (i ? raw(c, total(list, c)) : t('total')))] : []), []]; });
+  return card(title, [actions, search && rows.length > 8 && searchBox(x => { q = x; show(); })], note && h('p', { class: 'hint gap' }, note), box);
+}
+const branchName = id => nm(find(S.branches, id)), many = () => S.branches.length > 1 && !branch;
+const stat = (l, v, sub) => h('div', { class: 'card' }, h('span', null, l), h('b', null, v), sub && h('small', { class: 'sub' }, sub));
+const add = (rows, k) => rows.reduce((a, r) => a + (r[k] || 0), 0), avg = (total, orders) => (orders ? Math.round(total / orders) : 0);
+const group = (rows, key) => { const m = new Map(); for (const r of rows) { const k = key(r); m.set(k, [...(m.get(k) || []), r]); } return [...m.values()]; };
+const REPORTS = { summary: summaryReport, branches: branchesReport, items: itemsReport, shifts: shiftsReport, cashiers: cashiersReport, days: daysReport, hours: hoursReport, usage: usageReport };
+const REPORT_ICONS = { summary: 'reports', branches: 'home', items: 'pos', shifts: 'cash', cashiers: 'customers', days: 'orders', hours: 'shift', usage: 'stock' };
 async function reportsView(tools) {
+  const asked = location.hash.split('/')[1], kind = REPORTS[asked] ? asked : 'summary', files = [];
   periodPicker(tools);
-  const r = await api('report?' + query());
-  tools.append(btn(t('csv'), () => csv(r)));
-  const sales = r.sales + r.past.sales, orders = r.orders + r.past.orders;
-  const stat = (l, v) => h('div', { class: 'card' }, h('span', null, l), h('b', null, v));
-  return [h('div', { class: 'stats' }, stat(t('sales'), money(sales)), stat(t('invoices'), n(orders)), stat(t('avg_order'), money(orders ? Math.round(sales / orders) : 0)), stat(t('net_profit'), r.orders || !r.past.orders ? money(r.profit) : '—')),
+  const out = await REPORTS[kind](files), [a, b] = dates(), head = `${t('r_' + kind)} · ${branch ? branchName(branch) : S.branches.length > 1 ? t('all_branches') : nm(S.branches[0])} · ${dayName(a)}${a === b ? '' : ' – ' + dayName(b)}`;
+  return [h('nav', { class: 'rtabs', 'aria-label': t('reports') }, Object.keys(REPORTS).map(k => h('a', { href: '#reports/' + k, 'aria-current': k === kind ? 'page' : null }, icon(REPORT_ICONS[k]), t('r_' + k)))),
+    h('div', { class: 'row wrap rh' }, h('p', null, head), btn(t('csv'), () => download(`tlab-${kind}-${dates().join('-to-')}`, [[S.settings.shop_name], [head], [], ...files.flatMap(f => f())])), btn(t('print'), () => print())), ...[out].flat(9)];
+}
+const pull = (kind, extra = '') => api(`reports?kind=${kind}&${query()}${extra}`);
+// Easacc gave one total a day for each branch, so anything finer starts with the first sale made here.
+const onlyHere = past => past > 0 && h('p', { class: 'note gap' }, t('easacc_note'), ' ', money(past), ' ', t('easacc_note2'));
+
+async function summaryReport(files) {
+  const r = await api('report?' + query()), sales = r.sales + r.past.sales, orders = r.orders + r.past.orders;
+  files.push(() => summaryRows(r));
+  return [h('div', { class: 'stats' }, stat(t('sales'), money(sales)), stat(t('invoices'), n(orders)), stat(t('avg_order'), money(avg(sales, orders))), stat(t('net_profit'), r.orders || !r.past.orders ? money(r.profit) : '—')),
     r.past.orders > 0 && h('p', { class: 'note gap' }, t('includes_imported'), ' ', money(r.past.sales), '. ', t('profit_scope')),
     dates()[0] !== dates()[1] && card(`${t('daily_sales')} (${S.settings.currency})`, null, r.days.length ? columns(r.days) : h('p', { class: 'empty' }, t('no_sales'))),
     h('div', { class: 'halves' }, card(t('best_sellers'), null, table([t('drinks'), { end: t('sold') }, { end: t('before_discount') }], r.products.map(p => [[nm(p), h('small', { class: 'sub' }, catOf(p.product_id))], n(p.qty), money(p.total)]), t('no_sales'))),
@@ -812,6 +843,88 @@ async function reportsView(tools) {
       r.categories.length > 0 && card(t('categories'), null, table([t('category'), { end: t('sold') }, { end: t('before_discount') }], r.categories.map(x => [nm(find(S.categories, x.category_id)), n(x.qty), money(x.total)]), '')),
       r.apps.length > 0 && card(t('apps'), null, table([t('app'), { end: t('invoices') }, { end: t('sales') }, { end: t('app_fees') }], r.apps.map(x => [x.name, n(x.orders), money(x.total), money(x.fee)]), ''))),
     r.imported.length > 0 && importedCard(r.imported)];
+}
+
+async function branchesReport(files) {
+  const { data } = await pull('branches'), rows = data.filter(b => (b.active && !b.warehouse) || b.orders || b.past || b.expenses_total || b.losses).map(b => ({ ...b, all: b.sales + b.past, n: b.orders + b.past_orders })), sum = add(rows, 'all'), here = rows.filter(b => b.orders || b.expenses_total || b.losses || b.cash_diff || b.prep), name = [t('branch'), 'text', r => branchName(r.branch_id)];
+  const best = rows.reduce((a, r) => (r.all > (a?.all || 0) ? r : a), null), max = best?.all || 1, past = add(rows, 'past');
+  return [h('div', { class: 'stats' }, stat(t('sales'), money(sum)), stat(t('invoices'), n(add(rows, 'n'))), stat(t('avg_order'), money(avg(sum, add(rows, 'n')))), rows.length > 1 && best && stat(t('best_branch'), branchName(best.branch_id), money(best.all))),
+    sheet(files, t('branch_sales'), [[name[0], 'text', name[2], { show: r => [name[2](r), h('span', { class: 'hb', 'width%': r.all / max * 100 })] }], [t('invoices'), 'n', r => r.n], [t('sales'), 'money', r => r.all], [t('share'), 'share', r => (sum ? r.all / sum : 0)], [t('avg_order'), 'money', r => avg(r.all, r.n), { sum: l => avg(add(l, 'all'), add(l, 'n')) }], [t('discounts'), 'money', r => r.discounts], [t('returns'), 'money', r => r.refunds], ...(past ? [[t('from_easacc'), 'money', r => r.past]] : [])], rows, { sort: 2 }),
+    onlyHere(past),
+    here.length > 0 && [sheet(files, t('payment'), [name, ...['cash', 'card', 'wallet', 'credit', 'app'].map(k => [t('p_' + k), 'money', r => r[k] || 0]), [t('total'), 'money', r => r.sales]], here, { sort: 6 }),
+      sheet(files, t('order_type'), [name, ...['dine_in', 'takeaway', 'delivery'].map(k => [t(k), 'money', r => r[k] || 0]), [t('total'), 'money', r => r.sales]], here, { sort: 4 }),
+      sheet(files, t('branch_profit'), [name, [t('net_sales'), 'money', r => r.net], [t('cogs'), 'money', r => r.cogs + r.prep], [t('app_fees'), 'money', r => r.app_fees], [t('losses'), 'money', r => r.losses], [t('expenses'), 'money', r => r.expenses_total], [t('cash_diff'), 'money', r => r.cash_diff], [t('net_profit'), 'money', r => r.profit]], here, { sort: 7, note: [t('branch_profit_note'), add(here, 'uncosted') > 0 && [' ', t('uncosted_note'), ': ', money(add(here, 'uncosted'))]] })]];
+}
+
+let itemBy = 'product';
+const BY = { product: r => r.product_id, size: r => `${r.product_id}|${r.size_en}`, category: r => find(S.products, r.product_id).category_id, topping: r => r.id };
+function itemRows(d, by) {
+  const back = new Map(); if (by !== 'topping') for (const r of d.returned) back.set(BY[by](r), (back.get(BY[by](r)) || 0) + r.qty);
+  const rows = group(by === 'topping' ? d.toppings : d.sold, BY[by]).map(l => { const x = l[0], p = find(S.products, x.product_id); return { p, key: BY[by](x), name: by === 'topping' ? nm(x) : by === 'category' ? nm(find(S.categories, p.category_id)) : by === 'size' ? `${nm(p)} · ${nm(x, 'size')}` : nm(p), qty: add(l, 'qty'), total: add(l, 'total'), net: add(l, 'net'), back: back.get(BY[by](x)) || 0, at: l }; });
+  // Something sold on an earlier day can come back when none of it was sold.
+  if (by === 'product') for (const [id, k] of back) if (!rows.some(r => r.key === id)) { const p = find(S.products, id); rows.push({ p, key: id, name: nm(p), qty: 0, total: 0, net: 0, back: k, at: [] }); }
+  return rows;
+}
+function itemSheet(files, d, by, extra) {
+  const rows = itemRows(d, by), sum = add(rows, 'net');
+  return sheet(files, t('by_' + by), [[t(by === 'category' ? 'category' : by === 'topping' ? 'toppings' : 'item'), 'text', r => r.name, { show: r => (by === 'product' || by === 'size' ? h('div', { class: 'item' }, picture(r.p), r.name) : r.name) }], ...(by === 'product' || by === 'size' ? [[t('category'), 'text', r => catOf(r.p.id)]] : []), [t('sold'), 'n', r => r.qty], [t('before_discount'), 'money', r => r.total], [t('after_discount'), 'money', r => Math.round(r.net)], [t('share'), 'share', r => (sum ? r.net / sum : 0)], ...(by === 'topping' ? [] : [[t('came_back'), 'n', r => r.back]])], rows, { sort: by === 'product' || by === 'size' ? 2 : 1, search: true, ...extra });
+}
+async function itemsReport(files) {
+  const { data: d, past } = await pull('items'), sold = new Set(d.sold.map(r => r.product_id)), idle = on(S.products).filter(p => p.options !== 'prep' && p.sizes.length && !sold.has(p.id)), rows = itemRows(d, 'product'), top = rows.reduce((a, r) => (r.qty > (a?.qty || 0) ? r : a), null);
+  const shops = on(S.branches).filter(b => !b.warehouse);
+  return [h('div', { class: 'stats' }, stat(t('sold'), n(add(rows, 'qty'))), stat(t('items_sold'), n(sold.size)), stat(t('top_item'), top ? top.name : '—', top && `${n(top.qty)}`), stat(t('not_sold'), n(idle.length))),
+    onlyHere(past),
+    h('div', { class: 'cats row gap' }, Object.keys(BY).map(k => btn(t('by_' + k), () => { itemBy = k; render(); }, '', { 'aria-pressed': String(itemBy === k) }))),
+    itemSheet(files, d, itemBy, { note: d.delivery > 0 && [t('items_fee_note'), ' ', money(d.delivery)] }),
+    many() && rows.length > 0 && sheet(files, t('item_by_branch'), [[t('item'), 'text', r => r.name], ...shops.map(b => [nm(b), 'n', r => add(r.at.filter(x => x.branch_id === b.id), 'qty')]), [t('total'), 'n', r => r.qty]], rows.filter(r => r.qty), { sort: shops.length + 1, search: true }),
+    rows.length > 0 && idle.length > 0 && sheet(files, t('not_sold'), [[t('item'), 'text', p => nm(p)], [t('category'), 'text', p => catOf(p.id)]], idle, { sort: 1, up: true, search: true })];
+}
+
+async function shiftsReport(files) {
+  const all = await api('shifts?' + query()), open = all.filter(s => !s.closed_at), rows = all.filter(s => s.closed_at), diff = s => s.counted - s.expected, short = rows.filter(s => diff(s) < 0), paid = k => s => s.paid[k] || 0;
+  const items = async s => { try { const { data } = await api(`reports?kind=items&${query()}&shift=${s.id}`); dialog(`${t('shift_no')} #${s.id} · ${nm(s, 'branch')}`, itemSheet([], data, 'size', {}), { wide: true, cancel: t('close') }); } catch (e) { toast(errText(e.message)); } };
+  const buttons = ['', 'text', () => '', { show: s => h('div', { class: 'row' }, btn(t('items'), () => items(s), 'small'), s.closed_at && btn(t('view'), () => shiftReceipt(s), 'small')) }];
+  const cols = [['#', 'n', s => s.id, { sum: false }], buttons, ...(many() ? [[t('branch'), 'text', s => nm(s, 'branch')]] : []), [t('day'), 'text', s => s.day, { show: s => h('bdi', null, dayName(s.day)) }], [t('cashier'), 'text', s => s.closed_name || s.opened_name], [t('from'), 'text', s => clock(s.opened_at), { show: s => h('bdi', null, clock(s.opened_at)) }], [t('to'), 'text', s => (s.closed_at ? clock(s.closed_at) : t('open_now')), { show: s => (s.closed_at ? h('bdi', null, clock(s.closed_at)) : h('span', { class: 'tag good' }, t('open_now'))) }],
+    [t('invoices'), 'n', s => s.orders], [t('sales'), 'money', s => s.sales], [t('difference'), 'diff', s => (s.closed_at ? diff(s) : null)], [t('returns'), 'money', s => s.refunds], [t('discounts'), 'money', s => s.discounts], ...['cash', 'card', 'wallet', 'credit', 'app'].filter(k => all.some(paid(k))).map(k => [t('p_' + k), 'money', paid(k)]), [t('expenses'), 'money', s => s.expenses], [t('expected_cash'), 'money', s => s.expected], [t('counted_cash'), 'money', s => (s.closed_at ? s.counted : null)], [t('handed'), 'money', s => (s.closed_at ? s.counted - s.left_in : null)]];
+  const by = group(rows, s => s.branch_id).map(l => ({ id: l[0].branch_id, l, n: l.length, sales: add(l, 'sales') - add(l, 'refunds'), over: l.reduce((a, s) => a + Math.max(0, diff(s)), 0), short: l.reduce((a, s) => a + Math.min(0, diff(s)), 0) }));
+  return [h('div', { class: 'stats' }, stat(t('closed_shifts'), n(rows.length), open.length > 0 && `${t('open_now')}: ${n(open.length)}`), stat(t('net_of_returns'), money(add(all, 'sales') - add(all, 'refunds'))), stat(t('avg_shift'), money(avg(add(rows, 'sales') - add(rows, 'refunds'), rows.length))), stat(t('short_shifts'), n(short.length), short.length > 0 && money(-short.reduce((a, s) => a + diff(s), 0)))),
+    sheet(files, t('shifts'), cols, all, { sort: 0, search: true, empty: t('no_shifts') }),
+    many() && by.length > 1 && sheet(files, t('shifts_by_branch'), [[t('branch'), 'text', r => branchName(r.id)], [t('shifts'), 'n', r => r.n], [t('net_of_returns'), 'money', r => r.sales], [t('avg_shift'), 'money', r => avg(r.sales, r.n), { sum: l => avg(add(l, 'sales'), add(l, 'n')) }], [t('short'), 'money', r => -r.short], [t('over'), 'money', r => r.over]], by, { sort: 2 })];
+}
+
+async function cashiersReport(files) {
+  const { data, past } = await pull('cashiers'), sum = add(data, 'total');
+  return [onlyHere(past), sheet(files, t('r_cashiers'), [[t('name'), 'text', r => r.name], ...(many() ? [[t('branch'), 'text', r => branchName(r.branch_id)]] : []), [t('invoices'), 'n', r => r.orders], [t('sales'), 'money', r => r.total], [t('share'), 'share', r => (sum ? r.total / sum : 0)], [t('avg_order'), 'money', r => avg(r.total, r.orders), { sum: l => avg(add(l, 'total'), add(l, 'orders')) }], [t('discounts'), 'money', r => r.discount], [t('refunds_n'), 'n', r => r.refunds], [t('returns'), 'money', r => r.refunded], [t('closed_shifts'), 'n', r => r.shifts], [t('difference'), 'diff', r => (r.shifts ? r.diff : null)]], data, { sort: many() ? 3 : 2, note: t('cashiers_note') })];
+}
+
+const weekday = d => new Date(d + 'T00:00Z').toLocaleDateString(locale(), { timeZone: 'UTC', weekday: 'long' });
+async function daysReport(files) {
+  const { data, past } = await pull('days'), rows = group(data, r => r.day).map(l => ({ day: l[0].day, at: l, ...Object.fromEntries(['orders', 'total', 'discount', 'cash', 'card', 'wallet', 'credit', 'app', 'past'].map(k => [k, add(l, k)])) })), best = rows.reduce((a, r) => (r.total > (a?.total || 0) ? r : a), null), day = [t('day'), 'text', r => r.day, { show: r => h('bdi', null, dayName(r.day)) }], shops = on(S.branches).filter(b => !b.warehouse || data.some(r => r.branch_id === b.id));
+  return [h('div', { class: 'stats' }, stat(t('sales'), money(add(rows, 'total'))), stat(t('days_sold'), n(rows.length)), stat(t('day_avg'), money(avg(add(rows, 'total'), rows.length))), stat(t('best_day'), best ? dayName(best.day) : '—', best && [weekday(best.day), ' · ', money(best.total)])),
+    rows.length > 1 && card(`${t('daily_sales')} (${S.settings.currency})`, null, columns(rows)[0]),
+    many() && rows.length > 0 && sheet(files, t('day_by_branch'), [day, ...shops.map(b => [nm(b), 'money', r => add(r.at.filter(x => x.branch_id === b.id), 'total')]), [t('total'), 'money', r => r.total]], rows, { sort: 0 }),
+    sheet(files, t('r_days'), [day, [t('weekday'), 'text', r => weekday(r.day)], [t('invoices'), 'n', r => r.orders], [t('sales'), 'money', r => r.total], [t('avg_order'), 'money', r => avg(r.total, r.orders), { sum: l => avg(add(l, 'total'), add(l, 'orders')) }], [t('discounts'), 'money', r => r.discount], ...['cash', 'card', 'wallet', 'credit', 'app'].filter(k => add(rows, k)).map(k => [t('p_' + k), 'money', r => r[k]]), ...(past ? [[t('from_easacc'), 'money', r => r.past]] : [])], rows, { sort: 0 })];
+}
+
+async function hoursReport(files) {
+  const { data: { start, rows }, past } = await pull('hours');
+  if (!rows.length) return [onlyHere(past), card(t('r_hours'), null, h('p', { class: 'empty' }, t('no_sales')))];
+  const order = [...Array(24).keys()].map(k => (k + start) % 24), used = order.filter(x => rows.some(r => r.hour === x)), hours = order.slice(order.indexOf(used[0]), order.indexOf(used.at(-1)) + 1);
+  const name = x => new Date(Date.UTC(2024, 0, 1, x)).toLocaleTimeString(locale(), { timeZone: 'UTC', hour: 'numeric' }), week = [6, 0, 1, 2, 3, 4, 5], dayOf = d => weekday(`2024-01-0${d === 0 ? 7 : d}`), at = (d, x) => rows.find(r => r.weekday === d && r.hour === x)?.orders || 0, max = Math.max(...rows.map(r => r.orders));
+  const byHour = hours.map(x => { const l = rows.filter(r => r.hour === x); return { x, i: order.indexOf(x), orders: add(l, 'orders'), total: add(l, 'total') }; }), top = byHour.reduce((a, r) => (r.orders > a.orders ? r : a)), byDay = week.map(d => ({ d, orders: add(rows.filter(r => r.weekday === d), 'orders') })), busy = byDay.reduce((a, r) => (r.orders > a.orders ? r : a)), sum = add(byHour, 'total');
+  return [h('div', { class: 'stats' }, stat(t('top_hour'), h('bdi', null, name(top.x)), `${n(top.orders)} ${t('invoice_n')}`), stat(t('top_weekday'), dayOf(busy.d), `${n(busy.orders)} ${t('invoice_n')}`)), onlyHere(past),
+    card(t('week_map'), null, h('p', { class: 'hint gap' }, t('week_map_note')), h('div', { class: 'scroll' }, h('table', { class: 'heat' }, h('thead', null, h('tr', null, h('th', { scope: 'col' }, t('weekday')), hours.map(x => h('th', { scope: 'col' }, h('bdi', null, name(x)))))), h('tbody', null, week.map(d => h('tr', null, h('th', { scope: 'row' }, dayOf(d)), hours.map(x => { const v = at(d, x); return h('td', { class: 'h' + (v ? Math.ceil(v / max * 4) : 0) }, v ? n(v) : ''); }))))))),
+    sheet(files, t('r_hours'), [[t('hour'), 'n', r => r.i, { sum: false, show: r => h('bdi', null, name(r.x)) }], [t('invoices'), 'n', r => r.orders], [t('sales'), 'money', r => r.total], [t('share'), 'share', r => (sum ? r.total / sum : 0)], [t('avg_order'), 'money', r => avg(r.total, r.orders), { sum: l => avg(add(l, 'total'), add(l, 'orders')) }]], byHour, { sort: 0, up: true })];
+}
+
+async function usageReport(files) {
+  const { data } = await pull('stock'), of = (list, id) => list.find(r => r.ingredient_id === id)?.qty || 0;
+  const rows = group(data.moves, r => r.ingredient_id).map(l => {
+    const i = find(S.ingredients, l[0].ingredient_id), q = (...k) => add(l.filter(r => k.includes(r.kind)), 'qty'), end = of(data.now, i.id) - of(data.later, i.id);
+    return { i, end, start: end - add(l.filter(r => r.kind !== 'opening'), 'qty'), bought: q('purchase', 'void', 'sent_back'), moved: q('transfer'), prep: q('prep'), used: -q('sale', 'return'), waste: -q('waste'), count: q('count'), value: -Math.round(add(l.filter(r => ['sale', 'return'].includes(r.kind)), 'value')), lost: -Math.round(add(l.filter(r => ['waste', 'count'].includes(r.kind)), 'value')) };
+  }), m = (label, k) => [label, 'n', r => Math.round(r[k] * 10) / 10, { sum: false, show: r => (Math.abs(r[k]) < 0.05 ? '–' : measure(r[k], r.i.unit)) }];
+  return [h('div', { class: 'stats' }, stat(t('used_value'), money(add(rows, 'value'))), stat(t('losses'), money(add(rows, 'lost')))),
+    sheet(files, t('r_usage'), [[t('ingredient'), 'text', r => nm(r.i)], [t('unit'), 'text', r => t(r.i.unit)], m(t('at_start'), 'start'), m(t('purchases'), 'bought'), m(t('moved'), 'moved'), m(t('prep'), 'prep'), m(t('used_sales'), 'used'), m(t('waste'), 'waste'), m(t('count_diff'), 'count'), m(t('at_end'), 'end'), [t('used_value'), 'money', r => r.value], [t('losses'), 'money', r => r.lost]], rows, { sort: 10, search: true, note: t('usage_note'), empty: t('no_moves') })];
 }
 
 // ---- menu ----

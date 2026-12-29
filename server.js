@@ -199,6 +199,24 @@ export function createApp({ file = ':memory:', secure = false, setupCode = rando
   });
   const lastLeft = branch => get('SELECT left_in FROM shifts WHERE branch_id=? AND closed_at IS NOT NULL ORDER BY id DESC LIMIT 1', branch)?.left_in ?? null;
 
+  // Profit of one branch or of the whole shop; `w` limits any table that has a branch and a day.
+  function profit(w, a, whole) {
+    const t = get(`SELECT COALESCE(SUM(total) FILTER(WHERE status='paid'),0) AS sales, COALESCE(SUM(tax) FILTER(WHERE status='paid'),0) AS tax,
+      COALESCE(SUM(discount) FILTER(WHERE status='paid'),0) AS discounts, COUNT(*) FILTER(WHERE status='paid') AS orders,
+      COALESCE(SUM(total) FILTER(WHERE status='refunded'),0) AS refunds, COALESCE(SUM(cogs),0) AS cogs,
+      COALESCE(SUM(app_fee) FILTER(WHERE status='paid'),0) AS app_fees, COALESCE(SUM(uncosted) FILTER(WHERE status='paid'),0) AS uncosted FROM orders WHERE ${w}`, ...a);
+    t.refunds += get(`SELECT COALESCE(SUM(amount),0) AS v FROM returns WHERE whole=0 AND order_id IN (SELECT id FROM orders WHERE ${w})`, ...a).v;
+    const expenses = all(`SELECT category, SUM(amount) AS total FROM expenses WHERE ${w} AND voided=0 GROUP BY category ORDER BY total DESC`, ...a);
+    const losses = Math.round(-get(`SELECT COALESCE(SUM(value),0) AS v FROM stock_moves WHERE ${w} AND kind IN ('waste','count')`, ...a).v);
+    const prep = Math.round(-get(`SELECT COALESCE(SUM(value),0) AS v FROM stock_moves WHERE ${w} AND kind='prep'`, ...a).v);
+    const cash_diff = get(`SELECT COALESCE(SUM(counted-expected),0) AS v FROM shifts WHERE ${w} AND closed_at IS NOT NULL`, ...a).v
+      + get(`SELECT COALESCE(SUM(amount),0) AS v FROM money_moves JOIN accounts ON accounts.id=account_id WHERE ${w} AND money_moves.kind='count' AND voided=0`, ...a).v;
+    // Card machine and transfer fees belong to the whole shop, so they show only when no branch is chosen.
+    const bank_fees = !whole ? 0 : get(`SELECT COALESCE(SUM(fee),0) AS v FROM settlements WHERE ${w} AND voided=0`, ...a).v;
+    const net = t.sales - t.tax, spent = expenses.reduce((s, e) => s + e.total, 0);
+    return { ...t, net, prep, losses, cash_diff, bank_fees, expenses, expenses_total: spent, gross_profit: net - t.cogs - prep, profit: net - t.cogs - prep - t.app_fees - losses - spent - bank_fees + cash_diff };
+  }
+
   const hideCosts = o => { delete o.cogs; delete o.app_fee; delete o.uncosted; return o; };
 
   // Save a simple row: updates when an id is given, otherwise inserts.
@@ -830,23 +848,11 @@ export function createApp({ file = ':memory:', secure = false, setupCode = rando
     }],
     'GET /api/report': [MANAGE, c => {
       const f = branchFilter(c), a = [...f.args, ...range(c)], w = `${f.sql} AND day BETWEEN ? AND ?`;
-      const t = get(`SELECT COALESCE(SUM(total) FILTER(WHERE status='paid'),0) AS sales, COALESCE(SUM(tax) FILTER(WHERE status='paid'),0) AS tax,
-        COALESCE(SUM(discount) FILTER(WHERE status='paid'),0) AS discounts, COUNT(*) FILTER(WHERE status='paid') AS orders,
-        COALESCE(SUM(total) FILTER(WHERE status='refunded'),0) AS refunds, COALESCE(SUM(cogs),0) AS cogs,
-        COALESCE(SUM(app_fee) FILTER(WHERE status='paid'),0) AS app_fees, COALESCE(SUM(uncosted) FILTER(WHERE status='paid'),0) AS uncosted FROM orders WHERE ${w}`, ...a);
-      t.refunds += get(`SELECT COALESCE(SUM(amount),0) AS v FROM returns WHERE whole=0 AND order_id IN (SELECT id FROM orders WHERE ${w})`, ...a).v;
-      const expenses = all(`SELECT category, SUM(amount) AS total FROM expenses WHERE ${w} AND voided=0 GROUP BY category ORDER BY total DESC`, ...a);
-      const losses = Math.round(-get(`SELECT COALESCE(SUM(value),0) AS v FROM stock_moves WHERE ${w} AND kind IN ('waste','count')`, ...a).v);
-      const prep = Math.round(-get(`SELECT COALESCE(SUM(value),0) AS v FROM stock_moves WHERE ${w} AND kind='prep'`, ...a).v);
-      const cash_diff = get(`SELECT COALESCE(SUM(counted-expected),0) AS v FROM shifts WHERE ${w} AND closed_at IS NOT NULL`, ...a).v
-        + get(`SELECT COALESCE(SUM(amount),0) AS v FROM money_moves JOIN accounts ON accounts.id=account_id WHERE ${w} AND money_moves.kind='count' AND voided=0`, ...a).v;
-      // Card machine and transfer fees belong to the whole shop, so they show only when no branch is chosen.
-      const bank_fees = f.args.length ? 0 : get(`SELECT COALESCE(SUM(fee),0) AS v FROM settlements WHERE ${w} AND voided=0`, ...a).v;
+      const t = profit(w, a, !f.args.length);
       const past = get(`SELECT COALESCE(SUM(sales),0) AS sales, COALESCE(SUM(orders),0) AS orders FROM history WHERE ${w}`, ...a);
       const brought = !f.args.length && get('SELECT (SELECT COALESCE(SUM(opening),0) FROM suppliers)-(SELECT COALESCE(SUM(amount),0) FROM supplier_payments) AS v').v || 0;
-      const net = t.sales - t.tax, spent = expenses.reduce((s, e) => s + e.total, 0);
       return {
-        ...t, past, net, prep, losses, cash_diff, bank_fees, expenses, expenses_total: spent, gross_profit: net - t.cogs - prep, profit: net - t.cogs - prep - t.app_fees - losses - spent - bank_fees + cash_diff,
+        ...t, past,
         days: all(`SELECT day, SUM(total) AS total, SUM(orders) AS orders FROM (SELECT day, total, 1 AS orders FROM orders WHERE ${w} AND status='paid' UNION ALL SELECT day, sales, orders FROM history WHERE ${w}) GROUP BY day ORDER BY day`, ...a, ...a),
         products: all(`SELECT product_id, MAX(i.name_en) AS name_en, MAX(i.name_ar) AS name_ar, SUM(i.qty) AS qty, SUM(i.total) AS total FROM order_items i JOIN orders o ON o.id=i.order_id WHERE ${w} AND status='paid' GROUP BY product_id ORDER BY qty DESC LIMIT 10`, ...a),
         payments: all(`SELECT payment, SUM(total) AS total, COUNT(*) AS orders FROM orders WHERE ${w} AND status='paid' GROUP BY payment ORDER BY total DESC`, ...a),
@@ -857,6 +863,58 @@ export function createApp({ file = ':memory:', secure = false, setupCode = rando
         imported: all(`SELECT * FROM history_totals WHERE ${f.sql} ORDER BY sales DESC`, ...f.args),
         payable: get(`SELECT COALESCE(SUM(p.total-(SELECT COALESCE(SUM(amount),0) FROM payments WHERE purchase_id=p.id)),0) AS v FROM purchases p WHERE ${f.sql} AND voided=0`, ...f.args).v + brought
       };
+    }],
+
+    // The detailed reports. Sales are paid invoices by the day they were sold, as in the summary above.
+    'GET /api/reports': [MANAGE, c => {
+      const f = branchFilter(c), days = range(c), a = [...f.args, ...days], w = `${f.sql} AND day BETWEEN ? AND ?`;
+      const shift = c.query.get('shift') && owned(c, 'shifts', Number(c.query.get('shift')));
+      const METHODS = ['cash', 'card', 'wallet', 'credit', 'app'].map(p => `SUM(total) FILTER(WHERE payment='${p}') AS ${p}`).join();
+      const kinds = {
+        branches() {
+          const by = rows => new Map(rows.map(r => [r.branch_id, r]));
+          const paid = by(all(`SELECT branch_id, ${METHODS}, ${['dine_in', 'takeaway', 'delivery'].map(x => `SUM(total) FILTER(WHERE type='${x}') AS ${x}`)} FROM orders WHERE ${w} AND status='paid' GROUP BY branch_id`, ...a));
+          const past = by(all(`SELECT branch_id, SUM(sales) AS sales, SUM(orders) AS orders FROM history WHERE ${w} GROUP BY branch_id`, ...a));
+          return all('SELECT id AS branch_id, warehouse, active FROM branches').filter(b => !f.args.length || b.branch_id === f.args[0])
+            .map(b => ({ ...b, ...paid.get(b.branch_id), ...profit('branch_id=? AND day BETWEEN ? AND ?', [b.branch_id, ...days], false), past: past.get(b.branch_id)?.sales || 0, past_orders: past.get(b.branch_id)?.orders || 0 }));
+        },
+        // Net is after the invoice discount, shared over its lines by price.
+        items() {
+          const [q, x] = shift ? ['o.shift_id=?', [shift.id]] : [w, a], from = `FROM order_items i JOIN orders o ON o.id=i.order_id`, net = v => `SUM(${v}*1.0*(o.subtotal-o.discount)/MAX(o.subtotal,1))`;
+          return {
+            sold: all(`SELECT branch_id, product_id, size_en, MAX(size_ar) AS size_ar, SUM(i.qty) AS qty, SUM(i.total) AS total, ${net('i.total')} AS net ${from} WHERE ${q} AND status='paid' GROUP BY branch_id, product_id, size_en`, ...x),
+            toppings: all(`SELECT branch_id, j.value->>'id' AS id, MAX(j.value->>'name_en') AS name_en, MAX(j.value->>'name_ar') AS name_ar, SUM(i.qty) AS qty, SUM(i.qty*(j.value->>'price')) AS total, ${net("i.qty*(j.value->>'price')")} AS net ${from}, json_each(i.toppings) j WHERE ${q} AND status='paid' GROUP BY branch_id, 2`, ...x),
+            returned: all(`SELECT o.branch_id, i.product_id, i.size_en, SUM(i.qty) AS qty FROM return_items i JOIN returns r ON r.id=i.return_id JOIN orders o ON o.id=r.order_id WHERE ${shift ? 'r.shift_id=?' : f.sql + ' AND r.day BETWEEN ? AND ?'} GROUP BY o.branch_id, i.product_id, i.size_en`, ...x),
+            delivery: get(`SELECT COALESCE(SUM(delivery_fee),0) AS v FROM orders o WHERE ${q} AND status='paid'`, ...x).v
+          };
+        },
+        // A shortage belongs to whoever counted the drawer; a refund to whoever sold the invoice.
+        cashiers() {
+          const sold = all(`SELECT user_id, branch_id, COUNT(*) FILTER(WHERE status='paid') AS orders, COALESCE(SUM(total) FILTER(WHERE status='paid'),0) AS total, COALESCE(SUM(discount) FILTER(WHERE status='paid'),0) AS discount FROM orders WHERE ${w} GROUP BY user_id, branch_id`, ...a);
+          const back = all(`SELECT o.user_id, o.branch_id, COUNT(*) AS refunds, SUM(r.amount) AS refunded FROM returns r JOIN orders o ON o.id=r.order_id WHERE ${f.sql} AND r.day BETWEEN ? AND ? GROUP BY o.user_id, o.branch_id`, ...a);
+          const closed = all(`SELECT closed_by AS user_id, branch_id, COUNT(*) AS shifts, SUM(counted-expected) AS diff FROM shifts WHERE ${w} AND closed_at IS NOT NULL GROUP BY closed_by, branch_id`, ...a);
+          const rows = new Map();
+          for (const r of [...sold, ...back, ...closed]) { const k = `${r.user_id}|${r.branch_id}`; rows.set(k, { orders: 0, total: 0, discount: 0, refunds: 0, refunded: 0, shifts: 0, diff: 0, ...rows.get(k), ...r }); }
+          return [...rows.values()].map(r => ({ ...r, name: get('SELECT name FROM users WHERE id=?', r.user_id).name }));
+        },
+        days: () => all(`SELECT day, branch_id, COUNT(*) AS orders, SUM(total) AS total, SUM(discount) AS discount, ${METHODS}, 0 AS past FROM orders WHERE ${w} AND status='paid' GROUP BY day, branch_id
+          UNION ALL SELECT day, branch_id, orders, sales, 0, NULL, NULL, NULL, NULL, NULL, sales FROM history WHERE ${w}`, ...a, ...a),
+        hours() {
+          const local = new Intl.DateTimeFormat('en-GB', { timeZone: settings().timezone, hour: '2-digit', hourCycle: 'h23' }), rows = new Map();
+          // Ten-minute groups fit every time zone; the weekday is that of the working day, so a sale after midnight stays with its evening.
+          for (const r of all(`SELECT day, substr(at,1,15) AS slot, COUNT(*) AS orders, SUM(total) AS total FROM orders WHERE ${w} AND status='paid' GROUP BY day, slot`, ...a)) {
+            const hour = Number(local.format(new Date(r.slot + '0:00Z'))), weekday = new Date(r.day).getUTCDay(), k = weekday * 24 + hour, x = rows.get(k) || { weekday, hour, orders: 0, total: 0 };
+            x.orders += r.orders; x.total += r.total; rows.set(k, x);
+          }
+          return { start: Number(settings().day_start_hour), rows: [...rows.values()] };
+        },
+        stock: () => ({
+          now: all(`SELECT ingredient_id, SUM(qty) AS qty FROM stock WHERE ${f.sql} GROUP BY ingredient_id`, ...f.args),
+          later: all(`SELECT ingredient_id, SUM(qty) AS qty FROM stock_moves WHERE ${f.sql} AND day>? GROUP BY ingredient_id`, ...f.args, days[1]),
+          moves: all(`SELECT ingredient_id, kind, SUM(qty) AS qty, SUM(value) AS value FROM stock_moves WHERE ${w} GROUP BY ingredient_id, kind`, ...a)
+        })
+      };
+      return { past: shift ? 0 : get(`SELECT COALESCE(SUM(sales),0) AS v FROM history WHERE ${w}`, ...a).v, data: kinds[oneOf(c.query.get('kind'), Object.keys(kinds))]() };
     }],
 
     // ---- administration (owner) ----
