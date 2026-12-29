@@ -72,6 +72,12 @@ Every item shows a picture on the cashier screen. Until it has a photo, a drawin
 
 Photos are cut to a square and shrunk in the browser, kept in the database, and included in backups. Only the owner can change them.
 
+## Reports
+
+**Reports** has a summary and seven detailed reports: branches, items (by item, size, category or topping), shifts, cashiers, day by day, busy hours, and ingredient movement. Each works for any period and branch, sorts by any column, and can be printed or downloaded for Excel. Managers see only their own branch.
+
+Sales brought from Easacc are one total per day and branch, so they appear in the branch and day reports only. Item, shift, cashier and hour reports start with the first sale made in this system.
+
 ## How the numbers work
 
 - Prices include tax. The tax rate starts at 0%; set yours under Settings.

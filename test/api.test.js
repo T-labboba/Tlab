@@ -722,6 +722,58 @@ test('home overview and most ordered: right totals, own branch only', async t =>
   assert.equal((await s.cashier('popular?branch=2')).status, 403);
 });
 
+test('reports: every report adds up to the same sales, and each stays in its branch', async t => {
+  const s = await shop(); t.after(s.stop);
+  const add = (l, k) => l.reduce((a, r) => a + (r[k] || 0), 0), get = async (who, kind, extra = '') => who(`reports?kind=${kind}&from=${s.day}&to=${s.day}${extra}`);
+  await s.owner('settings', { ...s.boot.settings, tax_rate: 14, day_start_hour: 0, delivery_fees: '20' });
+  const other = s.boot.products[1].sizes[0].id, line = (size_id, qty, toppings = []) => ({ size_id, sugar: 50, ice: 'less', qty, toppings });
+  const first = await s.owner('orders', sale(s, { discount: 700, items: [line(s.size.id, 3, [1, 2]), line(other, 1)] }));
+  await s.owner('orders', sale(s, { branch_id: 2, payment: 'card', type: 'delivery', delivery_fee: 2000 }));
+  await s.cashier('orders', sale(s, { payment: 'wallet', items: [line(other, 2)] }));
+  const gone = await s.cashier('orders', sale(s));
+  await s.owner('orders/refund', { id: gone.id, note: 'x', restock: false });
+  await s.owner('orders/refund', { id: first.id, note: 'y', restock: true, items: [{ id: first.items[0].id, qty: 1 }] });
+  await s.owner('expenses', { branch_id: 2, category: 'rent', amount: 5000, day: s.day, note: '' });
+  await s.owner('stock/adjust', { branch_id: 1, ingredient_id: 1, kind: 'waste', qty: 5, note: '' });
+  s.app.db.exec(`INSERT INTO history VALUES(2,'${s.day}',90000,7)`);
+  const whole = await report(s), sales = whole.sales;
+  assert.ok(sales > 0 && whole.discounts > 0);
+
+  const b = (await get(s.owner, 'branches')).data;
+  assert.deepEqual(b.map(x => x.branch_id), [1, 2]);
+  for (const k of ['sales', 'orders', 'discounts', 'refunds', 'net', 'cogs', 'expenses_total', 'losses', 'profit']) assert.equal(add(b, k), whole[k], k);
+  assert.deepEqual([add(b, 'cash') + add(b, 'card') + add(b, 'wallet'), add(b, 'dine_in') + add(b, 'delivery'), add(b, 'past'), add(b, 'past_orders')], [sales, sales, 90000, 7]);
+
+  const { data: i, past } = await get(s.owner, 'items');
+  assert.equal(past, 90000);
+  assert.equal(Math.round(add(i.sold, 'net')) + i.delivery, sales); // after discounts, items and delivery fees are all there is
+  assert.deepEqual([i.sold.filter(x => x.product_id === s.boot.products[1].id).reduce((a, x) => a + x.qty, 0), add(i.sold, 'qty'), add(i.returned, 'qty'), i.delivery], [3, 7, 3, 2000]);
+  assert.deepEqual(i.toppings.map(x => [x.branch_id, x.id, x.qty]).sort(), [[1, 1, 2], [1, 2, 2], [2, 1, 2]]);
+
+  const c = (await get(s.owner, 'cashiers')).data;
+  assert.deepEqual([add(c, 'total'), add(c, 'orders'), add(c, 'refunds')], [sales, whole.orders, 2]);
+  assert.equal(c.find(x => x.name === 'cashier').refunded, gone.total);
+  const d = (await get(s.owner, 'days')).data;
+  assert.deepEqual([add(d, 'total'), add(d, 'orders')], [sales + 90000, whole.orders + 7]);
+  const h = (await get(s.owner, 'hours')).data;
+  assert.deepEqual([add(h.rows, 'total'), add(h.rows, 'orders'), h.start], [sales, whole.orders, 0]);
+  s.app.db.exec("UPDATE orders SET day='2026-01-05', at='2026-01-05T22:30:00.000Z' WHERE branch_id=2"); // half past midnight in Cairo, still Monday's working day
+  assert.deepEqual((await s.owner('reports?kind=hours&from=2026-01-05&to=2026-01-05')).data.rows.map(r => [r.weekday, r.hour, r.orders]), [[1, 0, 1]]);
+
+  const u = (await get(s.owner, 'stock', '&branch=1')).data, milk = await stockOf(s, 1);
+  assert.equal(u.now.find(x => x.ingredient_id === 1).qty, milk.qty);
+  for (const x of u.now) assert.ok(Math.abs(x.qty - add(u.moves.filter(m => m.ingredient_id === x.ingredient_id), 'qty')) < 0.01); // this shop started empty today
+
+  const shift = (await s.owner('shift?branch=1')).open.id, one = (await get(s.owner, 'items', '&shift=' + shift)).data;
+  assert.deepEqual([add(one.sold, 'qty'), add(one.returned, 'qty')], [5 - 0, 3]);
+  const mine = (await get(s.manager, 'branches')).data;
+  assert.deepEqual(mine.map(x => x.branch_id), [1]);
+  const theirs = (await s.owner('shift?branch=2')).open.id;
+  for (const x of ['&branch=2', '&shift=' + theirs]) assert.equal((await get(s.manager, 'items', x)).status, 403);
+  assert.equal((await get(s.cashier, 'branches')).status, 403);
+  for (const x of ['toString', '', 'x']) assert.equal((await get(s.owner, x)).status, 400);
+});
+
 test('daily backup: one a day, the last 14 kept', () => {
   const dir = mkdtempSync(join(tmpdir(), 'tlab-')), file = join(dir, 'a.db'), kept = () => readdirSync(join(dir, 'backups')).sort();
   try {
