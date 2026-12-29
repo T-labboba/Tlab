@@ -1,6 +1,8 @@
 import { t, nm, lang, setLang, applyLang, errText } from './i18n.js';
 import { couponCut } from './offers.js';
 import { icon, art } from './icons.js';
+import { createChat } from './assistant.js';
+import { findItems } from './sounds.js';
 
 // ---- helpers ----
 // Text always goes in as text nodes, so names typed by staff can never run as code.
@@ -22,6 +24,7 @@ const picture = p => { const c = find(S.categories, p.category_id); return h('sp
 const btn = (label, onclick, cls = '', props = {}) => h('button', { type: 'button', class: cls, onclick, ...props }, label);
 const root = document.getElementById('app');
 let S = null; // data from the server
+const chat = createChat({ h, btn, icon, t, api, errText, info: () => ({ on: S?.assistant, branch }) });
 let branch = null, cart = [], discount = 0, percent = false, orderKey = null, sale = { type: 'dine_in', app: null, fee: 0 };
 // The open order and chosen branch survive a page refresh in this tab, for the same user only.
 const keep = () => sessionStorage.setItem('open', JSON.stringify({ user: S.user.id, branch, cart, discount, percent, orderKey, sale }));
@@ -122,6 +125,7 @@ const needBranch = f => () => (oneBranch() ? f(oneBranch()) : toast(t('choose_br
 // ---- sign in and first run ----
 const langButton = () => btn(t('language'), () => { setLang(lang === 'ar' ? 'en' : 'ar'); S ? render() : gate(); }, '', { lang: lang === 'ar' ? 'en' : 'ar' });
 async function gate() {
+  chat.end();
   let st;
   try { st = await api('status'); } catch (e) { root.replaceChildren(h('div', { class: 'gate' }, h('form', null, errorBox(e), btn(t('retry'), gate, 'primary')))); return; }
   const user = { k: 'username', label: t('username'), dir: 'ltr', auto: 'username' };
@@ -195,14 +199,16 @@ async function render() {
       GROUPS.map(([g, list]) => [g && S.user.role !== 'cashier' && list.some(allowed) && h('span', { class: 'group' }, t(g)), list.filter(allowed).map(navLink)]),
       h('button', { type: 'button', class: 'me', onclick: meDialog }, h('span', { class: 'face', 'aria-hidden': 'true' }, S.user.name.trim()[0]), h('span', null, h('b', null, S.user.name), h('small', null, t(S.user.role))))),
     h('nav', { class: 'tabs', 'aria-label': t('menu_word') }, TABS[S.user.role].map(navLink), btn([icon('more'), h('span', null, t('more'))], moreDialog, TABS[S.user.role].includes(view) ? '' : 'on')),
-    h('main', { class: 'v-' + view }, h('div', { class: 'top' }, h('h1', null, t(view)), tools, pickBranch), body)));
+    h('main', { class: 'v-' + view }, h('div', { class: 'top' }, h('h1', null, t(view)), tools, pickBranch), body), chatty() && chat.button()));
   root.querySelector('.side [aria-current]')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
   try { const out = await VIEWS[view][0](tools); if (id === renderId) { body.replaceChildren(...[out].flat().filter(Boolean)); body.querySelector('.rtabs [aria-current]')?.scrollIntoView({ block: 'nearest', inline: 'center' }); } }
   catch (e) { if (id === renderId && S) body.replaceChildren(errorBox(e), btn(t('retry'), render)); if (!errKnown(e)) console.error(e); }
 }
+// Not on the selling screens, and not for a manager until the owner has turned it on.
+const chatty = () => !['pos', 'kitchen'].includes(view) && (S.assistant || (S.user.role === 'owner' && S.assistant === false));
 const navLink = k => h('a', { href: '#' + k, 'aria-current': k === view ? 'page' : null }, icon(k), h('span', null, t(k)));
 const signOut = async () => { try { await api('logout', {}); } catch (e) { return toast(errText(e.message)); } S = null; cart = []; discount = 0; orderKey = null; branch = null; sale = freshSale(); sessionStorage.removeItem('open'); gate(); };
-const accountButtons = close => h('div', { class: 'account' }, btn([icon('lang'), t('language')], () => { close(); setLang(lang === 'ar' ? 'en' : 'ar'); render(); }, '', { lang: lang === 'ar' ? 'en' : 'ar' }), btn([icon('key'), t('change_password')], () => { close(); passwordDialog(); }), btn([icon('out'), t('sign_out')], () => { close(); signOut(); }, 'danger'));
+const accountButtons = close => h('div', { class: 'account' }, btn([icon('lang'), t('language')], () => { close(); setLang(lang === 'ar' ? 'en' : 'ar'); chat.relabel(); render(); }, '', { lang: lang === 'ar' ? 'en' : 'ar' }), btn([icon('key'), t('change_password')], () => { close(); passwordDialog(); }), btn([icon('out'), t('sign_out')], () => { close(); signOut(); }, 'danger'));
 function meDialog() { const d = dialog(`${S.user.name} · ${t(S.user.role)}`, accountButtons(() => d.close()), { cancel: t('close') }); }
 function moreDialog() { const d = dialog(t('more'), [GROUPS.map(([, list]) => list.filter(allowed)).filter(x => x.length).map(list => h('div', { class: 'pages', onclick: e => { if (e.target.closest('a')) d.close(); } }, list.map(navLink))), accountButtons(() => d.close())], { cancel: t('close') }); }
 const errKnown = e => /^[a-z_]+$/.test(e.message);
@@ -257,7 +263,7 @@ async function posView(tools) {
   const draw = () => {
     const pick = (id, label, pic) => btn([pic, label], () => { tab = category = id; q = search.value = ''; draw(); scrollTo(0, 0); }, '', { 'aria-pressed': String(!q && tab === id) });
     bar.replaceChildren(...[best.length >= 4 && pick('top', t('most_sold'), icon('star')), pick('all', t('all'), icon('grid')), ...cats.map(c => pick(c.id, nm(c), picture(sold.find(p => p.category_id === c.id))))].filter(Boolean));
-    const shown = !q && tab === 'top' ? best : sold.filter(p => (q ? match(q, p.name_en, p.name_ar, catOf(p.id)) : tab === 'all' || p.category_id === tab));
+    const shown = !q && tab === 'top' ? best : q ? findItems(sold, p => match(q, p.name_en, p.name_ar, catOf(p.id)), q, p => p.name_en) : sold.filter(p => tab === 'all' || p.category_id === tab);
     grid.replaceChildren(...shown.length ? shown.map(p => h('button', { type: 'button', class: 'drink', 'data-id': p.id, onclick: () => (p.options === 'none' && p.sizes.length === 1 ? addLine(plainLine(p), drawCart) : drinkDialog(p, drawCart)) }, picture(p), h('b', null, nm(p)), (q || !cats.some(c => c.id === tab)) && h('small', null, catOf(p.id)), h('span', { class: 'price' }, p.sizes.length > 1 && h('small', null, t('from_price'), ' '), money(Math.min(...p.sizes.map(x => x.price)))))) : [h('p', { class: 'empty' }, t('no_match'))]);
     marks();
   };
@@ -554,6 +560,7 @@ async function returnsView(tools) {
 let orderDay = null;
 async function ordersView(tools) {
   const day = orderDay || S.today, rows = await api(`orders?day=${day}${branch ? '&branch=' + branch : ''}`);
+  if (S.user.role !== 'cashier') tools.append(h('a', { class: 'button', href: '#reports/search' }, icon('search'), t('r_search')));
   tools.append(h('input', { type: 'date', 'aria-label': t('day'), value: day, max: S.today, onchange: e => { orderDay = e.target.value || null; render(); } }));
   const good = rows.filter(o => o.status === 'paid'), sum = l => l.reduce((a, o) => a + o.total, 0);
   const box = h('section', { class: 'card' }, rows.length > 0 && totals([[t('total'), money(sum(good))], ...['cash', 'card', 'wallet', 'app', 'credit'].map(x => [t('p_' + x), sum(good.filter(o => o.payment === x))]).filter(([, v]) => v).map(([l, v]) => [l, money(v)])]), table(['#', t('time'), ...(S.branches.length > 1 && !branch ? [t('branch')] : []), t('order_type'), t('items'), t('payment'), t('status'), { end: t('total') }, { end: t('action') }],
@@ -818,8 +825,8 @@ const branchName = id => nm(find(S.branches, id)), many = () => S.branches.lengt
 const stat = (l, v, sub) => h('div', { class: 'card' }, h('span', null, l), h('b', null, v), sub && h('small', { class: 'sub' }, sub));
 const add = (rows, k) => rows.reduce((a, r) => a + (r[k] || 0), 0), avg = (total, orders) => (orders ? Math.round(total / orders) : 0);
 const group = (rows, key) => { const m = new Map(); for (const r of rows) { const k = key(r); m.set(k, [...(m.get(k) || []), r]); } return [...m.values()]; };
-const REPORTS = { summary: summaryReport, branches: branchesReport, items: itemsReport, shifts: shiftsReport, cashiers: cashiersReport, days: daysReport, hours: hoursReport, usage: usageReport };
-const REPORT_ICONS = { summary: 'reports', branches: 'home', items: 'pos', shifts: 'cash', cashiers: 'customers', days: 'orders', hours: 'shift', usage: 'stock' };
+const REPORTS = { summary: summaryReport, search: searchReport, costs: costsReport, branches: branchesReport, items: itemsReport, shifts: shiftsReport, cashiers: cashiersReport, days: daysReport, hours: hoursReport, usage: usageReport };
+const REPORT_ICONS = { summary: 'reports', search: 'search', costs: 'expenses', branches: 'home', items: 'pos', shifts: 'cash', cashiers: 'customers', days: 'orders', hours: 'shift', usage: 'stock' };
 async function reportsView(tools) {
   const asked = location.hash.split('/')[1], kind = REPORTS[asked] ? asked : 'summary', files = [];
   periodPicker(tools);
@@ -858,8 +865,75 @@ async function branchesReport(files) {
 
 let itemBy = 'product';
 const BY = { product: r => r.product_id, size: r => `${r.product_id}|${r.size_en}`, category: r => find(S.products, r.product_id).category_id, topping: r => r.id };
+// ---- advanced search ----
+let want = {};
+const WEEK = [6, 0, 1, 2, 3, 4, 5], weekdayName = d => new Date(Date.UTC(2024, 0, 7 + d)).toLocaleDateString(locale(), { weekday: 'long', timeZone: 'UTC' });
+async function searchReport(files) {
+  const out = h('div'), shops = many(), hits = h('span', { class: 'hint' }), items = S.products.filter(p => p.options !== 'prep');
+  const found = () => (want.text?.trim() ? findItems(items, p => match(want.text, p.name_en, p.name_ar), want.text, p => p.name_en) : []);
+  let people = [], turn = 0, timer;
+  const choose = (k, label, options) => h('label', { class: 'f' }, label, h('select', { name: k, onchange: e => { want[k] = e.target.value; run(); } }, [['', t('all')], ...options].map(([v, l]) => h('option', { value: v, selected: String(v) === String(want[k] ?? '') }, l))));
+  const type = (k, label, props) => h('label', { class: 'f' }, label, h('input', { name: k, value: want[k] ?? '', autocomplete: 'off', ...props, oninput: e => { want[k] = e.target.value; clearTimeout(timer); timer = setTimeout(run, 350); } }), k === 'text' && hits);
+  const hours = Array.from({ length: 24 }, (_, i) => [i, hourName(i)]), who = h('div', { class: 'who' });
+  const filled = () => Object.keys(want).filter(k => String(want[k] ?? '').trim());
+  const clear = btn(t('clear_filters'), () => { want = {}; render(); }, 'small');
+  const more = ['app', 'cashier', 'status', 'weekday', 'hour_from', 'hour_to', 'min', 'max', 'number', 'discounted'];
+  const label = (k, v) => ({ category: () => nm(find(S.categories, v)), topping: () => nm(find(S.toppings, v)), payment: () => t('p_' + v), type: () => t(v), app: () => find(S.apps, v).name, cashier: () => people.find(x => String(x.id) === String(v))?.name ?? v, status: () => t('s_' + v), weekday: () => weekdayName(Number(v)), hour_from: () => hourName(Number(v)), hour_to: () => hourName(Number(v)), discounted: () => t('yes') }[k] || (() => v))();
+  const title = { text: 'item', topping: 'toppings', type: 'order_type', hour_from: 'hour_from', hour_to: 'hour_to', min: 'min_total', max: 'max_total', number: 'order_no', discounted: 'only_discounted', status: 'status' };
+  async function run() {
+    const mine = ++turn, list = found(), q = new URLSearchParams();
+    clear.hidden = !filled().length;
+    hits.replaceChildren(want.text?.trim() ? `${t('matching_items')}: ${n(list.length)}` : t('item_hint'));
+    for (const k of filled()) if (k !== 'text') q.set(k, k === 'min' || k === 'max' ? minor(want[k]) : want[k]);
+    if (list.length) q.set('product', list.map(p => p.id).join());
+    files.length = 0;
+    if (want.text?.trim() && !list.length) return out.replaceChildren(h('p', { class: 'empty' }, t('no_match')));
+    try {
+      const d = await api(`search?${query()}&${q}`);
+      if (mine !== turn) return;
+      people = d.people;
+      if (!who.firstChild && people.length > 1) who.append(choose('cashier', t('cashier'), people.map(x => [x.id, x.name])));
+      out.replaceChildren(...results(d).flat(9).filter(Boolean));
+    } catch (e) { if (mine === turn) out.replaceChildren(errorBox(e)); }
+  }
+  function results(d) {
+    const picked = filled().some(k => ['text', 'category', 'topping'].includes(k)), T = d.totals, net = [t('after_discount'), 'money', r => Math.round(r.net)], pieces = [t('sold'), 'n', r => r.qty], bills = [t('invoices'), 'n', r => r.orders, { sum: () => T.orders }];
+    if (filled().length) files.push(() => [[t('filters')], ...filled().map(k => [t(title[k] || k), label(k, want[k])]), []]);
+    if (!T.orders) return [onlyHere(d.past), h('p', { class: 'empty' }, t('no_match'))];
+    const span = dates()[0] !== dates()[1];
+    return [h('div', { class: 'stats' }, stat(t('sold'), n(T.qty), span && `${n(T.qty / d.days.length, 1)} ${t('per_day')}`), stat(t(picked ? 'item_sales' : 'invoice_sales'), money(Math.round(picked ? T.net : T.total)), picked && t('after_discount')), stat(t('invoices'), n(T.orders)), stat(t('avg_order'), money(avg(T.total, T.orders)))),
+      onlyHere(d.past),
+      span && card(`${t('item_days')} (${S.settings.currency})`, null, columns(d.days.map(x => ({ day: x.day, total: Math.round(x.net), orders: x.orders })))),
+      itemSheet(files, d, 'size'),
+      h('div', { class: 'halves pairs' }, shops && d.branches.length > 0 && sheet(files, t('branches'), [[t('branch'), 'text', r => branchName(r.branch_id)], pieces, net, bills], d.branches, { sort: 1 }),
+        sheet(files, t('payment'), [[t('payment'), 'text', r => t('p_' + r.payment)], pieces, net, bills], d.payments, { sort: 2 }),
+        sheet(files, t('r_hours'), [[t('hour'), 'text', r => hourName(r.hour)], pieces, net, bills], d.hours, { sort: 1 }),
+        span && sheet(files, t('r_days'), [[t('day'), 'text', r => r.day, { show: r => h('bdi', null, dayName(r.day)) }], pieces, net, bills], d.days, { sort: 0 })),
+      sheet(files, t('invoices'), [['#', 'n', o => o.number, { sum: false }], ['', 'text', () => '', { show: o => btn(t('view'), () => receiptDialog(o, null), 'small') }], ...(shops ? [[t('branch'), 'text', o => nm(o, 'branch')]] : []), [t('day'), 'text', o => o.at, { show: o => h('bdi', null, `${dayName(o.day)} ${clock(o.at)}`) }], [t('items'), 'text', o => o.items.map(i => `${i.qty} × ${nm(i)}`).join(lang === 'ar' ? '، ' : ', '), { show: o => o.items.map(i => h('div', null, `${n(i.qty)} × `, h('bdi', null, nm(i)))) }], [t('cashier'), 'text', o => o.cashier], [t('payment'), 'text', o => t('p_' + o.payment)], [t('discount'), 'money', o => o.discount], [t('total'), 'money', o => o.total]], d.invoices, { sort: shops ? 3 : 2, note: T.orders > d.invoices.length && `${t('latest_only')} ${n(d.invoices.length)} / ${n(T.orders)}` })];
+  }
+  const form = card(t('r_search'), clear, h('div', { class: 'filters' }, type('text', t('item'), { type: 'search', placeholder: t('item_example') }),
+      choose('category', t('category'), S.categories.map(c => [c.id, nm(c)])), choose('topping', t('toppings'), S.toppings.map(c => [c.id, nm(c)])), choose('payment', t('payment'), ['cash', 'card', 'wallet', 'credit', 'app'].map(k => [k, t('p_' + k)])), choose('type', t('order_type'), ['dine_in', 'takeaway', 'delivery'].map(k => [k, t(k)]))),
+    h('details', { open: more.some(k => want[k]) }, h('summary', null, t('more_filters')), h('div', { class: 'filters' }, choose('weekday', t('weekday'), WEEK.map(d => [d, weekdayName(d)])), choose('hour_from', t('hour_from'), hours), choose('hour_to', t('hour_to'), hours), who, choose('status', t('status'), ['refunded', 'part'].map(k => [k, t('s_' + k)])), choose('discounted', t('only_discounted'), [[1, t('yes')]]), S.apps.length > 0 && choose('app', t('app'), S.apps.map(x => [x.id, x.name])),
+      type('min', t('min_total'), { type: 'number', min: 0, inputmode: 'decimal' }), type('max', t('max_total'), { type: 'number', min: 0, inputmode: 'decimal' }), type('number', t('order_no'), { type: 'number', min: 1, step: 1, inputmode: 'numeric' }))));
+  await run();
+  return [form, out];
+}
+
+// ---- costs ----
+async function costsReport(files) {
+  const { data: d, past } = await pull('costs'), T = d.totals, name = x => `${nm(find(S.products, x.product_id))} · ${nm(x, 'size')}`, known = d.items.filter(x => x.cost != null), unknown = d.items.filter(x => x.cost == null);
+  const goods = T.cogs + T.prep, spends = [[t('cogs'), T.cogs], [t('prep_cost'), T.prep], [t('app_fees'), T.app_fees], [t('losses'), T.losses], [t('bank_fees'), T.bank_fees], ...T.expenses.map(e => [t('x_' + e.category) === 'x_' + e.category ? e.category : t('x_' + e.category), e.total])].filter(x => x[1]).map(([label, total]) => ({ label, total })), all = add(spends, 'total'), pct = v => n(v * 100, 1) + '%';
+  return [h('div', { class: 'stats' }, stat(t('total_costs'), money(all)), stat(t('cogs'), money(goods), T.net > 0 && `${pct(goods / T.net)} ${t('of_net_sales')}`), stat(t('expenses'), money(T.expenses_total)), stat(t('losses'), money(T.losses))),
+    past > 0 && h('p', { class: 'note gap' }, t('costs_easacc')),
+    sheet(files, t('where_money'), [[t('cost_kind'), 'text', r => r.label], [t('total'), 'money', r => r.total], [t('share'), 'share', r => (all ? r.total / all : 0)]], spends, { sort: 1, empty: t('no_costs') }),
+    sheet(files, t('item_costs'), [[t('item'), 'text', name], [t('category'), 'text', x => catOf(x.product_id)], [t('price'), 'money', x => x.price, { sum: false }], [t('cost'), 'money', x => x.cost, { sum: false }], [t('cost_share'), 'share', x => (x.net_price ? x.cost / x.net_price : 0), { sum: false }], [t('unit_profit'), 'money', x => x.net_price - x.cost, { sum: false }], [t('sold'), 'n', x => x.qty], [t('items_profit'), 'money', x => (x.spent == null ? null : x.net - x.spent)]], known, { sort: 4, search: true, note: t('item_costs_note'), empty: t('no_item_costs') }),
+    unknown.length > 0 && sheet(files, `${t('no_cost_items')} (${n(unknown.length)})`, [[t('item'), 'text', name], [t('category'), 'text', x => catOf(x.product_id)], [t('price'), 'money', x => x.price, { sum: false }], [t('sold'), 'n', x => x.qty]], unknown, { sort: 3, search: true, note: t('no_cost_note') }),
+    h('div', { class: 'halves' }, sheet(files, t('used_cost'), [[t('ingredient'), 'text', x => nm(find(S.ingredients, x.ingredient_id))], [t('used'), 'text', x => measure(Math.round(x.qty), find(S.ingredients, x.ingredient_id).unit)], [t('cost'), 'money', x => Math.round(x.value)]], d.used, { sort: 2, search: true, empty: t('no_costs') }),
+      sheet(files, t('by_supplier'), [[t('supplier'), 'text', x => x.name], [t('invoices'), 'n', x => x.n], [t('total'), 'money', x => x.total]], d.suppliers, { sort: 2, empty: t('no_purchases') }))];
+}
+
 function itemRows(d, by) {
-  const back = new Map(); if (by !== 'topping') for (const r of d.returned) back.set(BY[by](r), (back.get(BY[by](r)) || 0) + r.qty);
+  const back = new Map(); if (by !== 'topping') for (const r of d.returned || []) back.set(BY[by](r), (back.get(BY[by](r)) || 0) + r.qty);
   const rows = group(by === 'topping' ? d.toppings : d.sold, BY[by]).map(l => { const x = l[0], p = find(S.products, x.product_id); return { p, key: BY[by](x), name: by === 'topping' ? nm(x) : by === 'category' ? nm(find(S.categories, p.category_id)) : by === 'size' ? `${nm(p)} · ${nm(x, 'size')}` : nm(p), qty: add(l, 'qty'), total: add(l, 'total'), net: add(l, 'net'), back: back.get(BY[by](x)) || 0, at: l }; });
   // Something sold on an earlier day can come back when none of it was sold.
   if (by === 'product') for (const [id, k] of back) if (!rows.some(r => r.key === id)) { const p = find(S.products, id); rows.push({ p, key: id, name: nm(p), qty: 0, total: 0, net: 0, back: k, at: [] }); }
@@ -867,7 +941,7 @@ function itemRows(d, by) {
 }
 function itemSheet(files, d, by, extra) {
   const rows = itemRows(d, by), sum = add(rows, 'net');
-  return sheet(files, t('by_' + by), [[t(by === 'category' ? 'category' : by === 'topping' ? 'toppings' : 'item'), 'text', r => r.name, { show: r => (by === 'product' || by === 'size' ? h('div', { class: 'item' }, picture(r.p), r.name) : r.name) }], ...(by === 'product' || by === 'size' ? [[t('category'), 'text', r => catOf(r.p.id)]] : []), [t('sold'), 'n', r => r.qty], [t('before_discount'), 'money', r => r.total], [t('after_discount'), 'money', r => Math.round(r.net)], [t('share'), 'share', r => (sum ? r.net / sum : 0)], ...(by === 'topping' ? [] : [[t('came_back'), 'n', r => r.back]])], rows, { sort: by === 'product' || by === 'size' ? 2 : 1, search: true, ...extra });
+  return sheet(files, t('by_' + by), [[t(by === 'category' ? 'category' : by === 'topping' ? 'toppings' : 'item'), 'text', r => r.name, { show: r => (by === 'product' || by === 'size' ? h('div', { class: 'item' }, picture(r.p), r.name) : r.name) }], ...(by === 'product' || by === 'size' ? [[t('category'), 'text', r => catOf(r.p.id)]] : []), [t('sold'), 'n', r => r.qty], [t('before_discount'), 'money', r => r.total], [t('after_discount'), 'money', r => Math.round(r.net)], [t('share'), 'share', r => (sum ? r.net / sum : 0)], ...(by === 'topping' || !d.returned ? [] : [[t('came_back'), 'n', r => r.back]])], rows, { sort: by === 'product' || by === 'size' ? 2 : 1, search: true, ...extra });
 }
 async function itemsReport(files) {
   const { data: d, past } = await pull('items'), sold = new Set(d.sold.map(r => r.product_id)), idle = on(S.products).filter(p => p.options !== 'prep' && p.sizes.length && !sold.has(p.id)), rows = itemRows(d, 'product'), top = rows.reduce((a, r) => (r.qty > (a?.qty || 0) ? r : a), null);
@@ -897,6 +971,7 @@ async function cashiersReport(files) {
   return [onlyHere(past), sheet(files, t('r_cashiers'), [[t('name'), 'text', r => r.name], ...(many() ? [[t('branch'), 'text', r => branchName(r.branch_id)]] : []), [t('invoices'), 'n', r => r.orders], [t('sales'), 'money', r => r.total], [t('share'), 'share', r => (sum ? r.total / sum : 0)], [t('avg_order'), 'money', r => avg(r.total, r.orders), { sum: l => avg(add(l, 'total'), add(l, 'orders')) }], [t('discounts'), 'money', r => r.discount], [t('refunds_n'), 'n', r => r.refunds], [t('returns'), 'money', r => r.refunded], [t('closed_shifts'), 'n', r => r.shifts], [t('difference'), 'diff', r => (r.shifts ? r.diff : null)]], data, { sort: many() ? 3 : 2, note: t('cashiers_note') })];
 }
 
+const hourName = x => new Date(Date.UTC(2024, 0, 1, x)).toLocaleTimeString(locale(), { timeZone: 'UTC', hour: 'numeric' });
 const weekday = d => new Date(d + 'T00:00Z').toLocaleDateString(locale(), { timeZone: 'UTC', weekday: 'long' });
 async function daysReport(files) {
   const { data, past } = await pull('days'), rows = group(data, r => r.day).map(l => ({ day: l[0].day, at: l, ...Object.fromEntries(['orders', 'total', 'discount', 'cash', 'card', 'wallet', 'credit', 'app', 'past'].map(k => [k, add(l, k)])) })), best = rows.reduce((a, r) => (r.total > (a?.total || 0) ? r : a), null), day = [t('day'), 'text', r => r.day, { show: r => h('bdi', null, dayName(r.day)) }], shops = on(S.branches).filter(b => !b.warehouse || data.some(r => r.branch_id === b.id));
@@ -910,7 +985,7 @@ async function hoursReport(files) {
   const { data: { start, rows }, past } = await pull('hours');
   if (!rows.length) return [onlyHere(past), card(t('r_hours'), null, h('p', { class: 'empty' }, t('no_sales')))];
   const order = [...Array(24).keys()].map(k => (k + start) % 24), used = order.filter(x => rows.some(r => r.hour === x)), hours = order.slice(order.indexOf(used[0]), order.indexOf(used.at(-1)) + 1);
-  const name = x => new Date(Date.UTC(2024, 0, 1, x)).toLocaleTimeString(locale(), { timeZone: 'UTC', hour: 'numeric' }), week = [6, 0, 1, 2, 3, 4, 5], dayOf = d => weekday(`2024-01-0${d === 0 ? 7 : d}`), at = (d, x) => rows.find(r => r.weekday === d && r.hour === x)?.orders || 0, max = Math.max(...rows.map(r => r.orders));
+  const name = hourName, week = [6, 0, 1, 2, 3, 4, 5], dayOf = d => weekday(`2024-01-0${d === 0 ? 7 : d}`), at = (d, x) => rows.find(r => r.weekday === d && r.hour === x)?.orders || 0, max = Math.max(...rows.map(r => r.orders));
   const byHour = hours.map(x => { const l = rows.filter(r => r.hour === x); return { x, i: order.indexOf(x), orders: add(l, 'orders'), total: add(l, 'total') }; }), top = byHour.reduce((a, r) => (r.orders > a.orders ? r : a)), byDay = week.map(d => ({ d, orders: add(rows.filter(r => r.weekday === d), 'orders') })), busy = byDay.reduce((a, r) => (r.orders > a.orders ? r : a)), sum = add(byHour, 'total');
   return [h('div', { class: 'stats' }, stat(t('top_hour'), h('bdi', null, name(top.x)), `${n(top.orders)} ${t('invoice_n')}`), stat(t('top_weekday'), dayOf(busy.d), `${n(busy.orders)} ${t('invoice_n')}`)), onlyHere(past),
     card(t('week_map'), null, h('p', { class: 'hint gap' }, t('week_map_note')), h('div', { class: 'scroll' }, h('table', { class: 'heat' }, h('thead', null, h('tr', null, h('th', { scope: 'col' }, t('weekday')), hours.map(x => h('th', { scope: 'col' }, h('bdi', null, name(x)))))), h('tbody', null, week.map(d => h('tr', null, h('th', { scope: 'row' }, dayOf(d)), hours.map(x => { const v = at(d, x); return h('td', { class: 'h' + (v ? Math.ceil(v / max * 4) : 0) }, v ? n(v) : ''); }))))))),

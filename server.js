@@ -9,6 +9,7 @@ import { extname, join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { openDb, loadSampleMenu, DEFAULTS } from './db.js';
 import { couponCut } from './public/offers.js';
+import { createAssistant } from './assistant.js';
 import { parseCopy, loadCopy, parseSheet, loadSheet } from './import.js';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -45,8 +46,10 @@ const verify = (pw, stored) => {
 const password = v => (typeof v === 'string' && v.length >= 8 && v.length <= 200 && /\D/.test(v) ? v : fail('weak_password'));
 const digest = t => createHash('sha256').update(t).digest('hex');
 
-export function createApp({ file = ':memory:', secure = false, setupCode = randomBytes(4).toString('hex') } = {}) {
+export function createApp({ file = ':memory:', secure = false, setupCode = randomBytes(4).toString('hex'), aiKey, aiUrl } = {}) {
   const db = openDb(file);
+  let hourOf; // the shop's clock hour of a sale, set by each search
+  db.function('local_hour', slot => hourOf(slot));
   const all = (q, ...a) => db.prepare(q).all(...a);
   const get = (q, ...a) => db.prepare(q).get(...a);
   const run = (q, ...a) => db.prepare(q).run(...a);
@@ -283,6 +286,7 @@ export function createApp({ file = ':memory:', secure = false, setupCode = rando
         toppings: all('SELECT * FROM toppings').map(({ std_cost, ...x }) => (staff ? { ...x, std_cost } : x)),
         ingredients: staff ? all('SELECT * FROM ingredients') : all('SELECT id,name_en,name_ar,unit FROM ingredients WHERE id IN (SELECT makes_id FROM sizes)'), // a cashier records what batches make
         suppliers: staff ? all('SELECT id,name,phone,active FROM suppliers') : [],
+        ...(staff && { assistant: Boolean(aiKey) }),
         apps: all(`SELECT ${staff ? '*' : 'id,name,active'} FROM apps`),
         accounts: staff ? all('SELECT * FROM accounts').filter(a => c.user.role === 'owner' || a.branch_id === c.user.branch_id || (a.branch_id === null && a.active)) : []
       };
@@ -908,6 +912,26 @@ export function createApp({ file = ':memory:', secure = false, setupCode = rando
           }
           return { start: Number(settings().day_start_hour), rows: [...rows.values()] };
         },
+        // What each item costs to make at today's ingredient costs. Unknown when an ingredient has no cost yet.
+        costs() {
+          const cost = new Map(all(`SELECT ingredient_id, COALESCE(SUM(MAX(qty,0)*avg_cost)/NULLIF(SUM(MAX(qty,0)),0), MAX(avg_cost)) AS v FROM stock WHERE ${f.sql} AND avg_cost>0 GROUP BY ingredient_id`, ...f.args).map(x => [x.ingredient_id, x.v]));
+          const recipes = Map.groupBy(all('SELECT * FROM recipes'), x => x.size_id), rate = Number(settings().tax_rate);
+          const make = (parts, fixed) => (parts.length ? parts.reduce((v, x) => (v == null || !cost.has(x.ingredient_id) ? null : v + cost.get(x.ingredient_id) * x.qty), 0) : fixed);
+          const top = new Map(all('SELECT * FROM toppings').map(x => [x.id, make(x.ingredient_id ? [x] : [], x.std_cost)]));
+          const from = `FROM order_items i JOIN orders o ON o.id=i.order_id`, ok = `WHERE ${w} AND status='paid'`;
+          const sold = new Map(all(`SELECT size_id, SUM(i.qty) AS qty, SUM(i.total*1.0*(o.subtotal-o.discount)/MAX(o.subtotal,1)) AS net ${from} ${ok} GROUP BY size_id`, ...a).map(x => [x.size_id, x]));
+          const extra = Map.groupBy(all(`SELECT size_id, j.value->>'id' AS id, SUM(i.qty) AS qty ${from}, json_each(i.toppings) j ${ok} GROUP BY size_id, 2`, ...a), x => x.size_id);
+          return {
+            totals: profit(w, a, !f.args.length),
+            items: all("SELECT s.id, s.product_id, s.name_en AS size_en, s.name_ar AS size_ar, s.price, s.std_cost, s.active AND p.active AS active FROM sizes s JOIN products p ON p.id=s.product_id WHERE p.options<>'prep'").filter(x => x.active || sold.has(x.id)).map(({ std_cost, ...x }) => {
+              const each = make(recipes.get(x.id) || [], std_cost), n = sold.get(x.id), net = (n?.net || 0) * 100 / (100 + rate);
+              const spent = !n ? 0 : (extra.get(x.id) || []).reduce((v, y) => (v == null || top.get(y.id) == null ? null : v + top.get(y.id) * y.qty), each == null ? null : each * n.qty);
+              return { ...x, cost: each == null ? null : Math.round(each), net_price: Math.round(x.price * 100 / (100 + rate)), qty: n?.qty || 0, net: Math.round(net), spent: spent == null ? null : Math.round(spent) };
+            }),
+            used: all(`SELECT ingredient_id, -SUM(qty) AS qty, -SUM(value) AS value FROM stock_moves WHERE ${w} AND kind IN ('sale','return','prep') GROUP BY ingredient_id HAVING SUM(value)<0 ORDER BY value DESC`, ...a),
+            suppliers: all(`SELECT s.name, COUNT(*) AS n, SUM(p.total) AS total FROM purchases p JOIN suppliers s ON s.id=p.supplier_id WHERE ${w} AND voided=0 GROUP BY s.id ORDER BY total DESC`, ...a)
+          };
+        },
         stock: () => ({
           now: all(`SELECT ingredient_id, SUM(qty) AS qty FROM stock WHERE ${f.sql} GROUP BY ingredient_id`, ...f.args),
           later: all(`SELECT ingredient_id, SUM(qty) AS qty FROM stock_moves WHERE ${f.sql} AND day>? GROUP BY ingredient_id`, ...f.args, days[1]),
@@ -916,6 +940,43 @@ export function createApp({ file = ':memory:', secure = false, setupCode = rando
       };
       return { past: shift ? 0 : get(`SELECT COALESCE(SUM(sales),0) AS v FROM history WHERE ${w}`, ...a).v, data: kinds[oneOf(c.query.get('kind'), Object.keys(kinds))]() };
     }],
+
+    // Any mix of filters over the invoices. An item filter picks invoices that hold the item, and counts only those lines.
+    'GET /api/search': [MANAGE, c => {
+      const f = branchFilter(c), days = range(c), q = k => c.query.get(k) || null, num = (k, min, max) => (q(k) == null ? null : int(Number(q(k)), min, max));
+      const wo = [f.sql.replace('branch_id', 'o.branch_id'), 'o.day BETWEEN ? AND ?'], ao = [...f.args, ...days], wi = ['1=1'], ai = [];
+      const order = (sql, ...v) => { wo.push(sql); ao.push(...v); }, item = (sql, ...v) => { wi.push(sql); ai.push(...v); };
+      const clock = new Intl.DateTimeFormat('en-GB', { timeZone: settings().timezone, hour: '2-digit', hourCycle: 'h23' }), seen = new Map();
+      hourOf = slot => { if (!seen.has(slot)) seen.set(slot, Number(clock.format(new Date(slot + '0:00Z')))); return seen.get(slot); };
+      const HOUR = 'local_hour(substr(o.at,1,15))', status = oneOf(q('status') ?? 'paid', ['paid', 'refunded', 'part']);
+      order(status === 'refunded' ? "o.status='refunded'" : "o.status='paid'");
+      if (status === 'part') order('EXISTS(SELECT 1 FROM returns WHERE order_id=o.id AND whole=0)');
+      if (q('payment')) order('o.payment=?', oneOf(q('payment'), ['cash', 'card', 'wallet', 'credit', 'app']));
+      if (q('type')) order('o.type=?', oneOf(q('type'), ['dine_in', 'takeaway', 'delivery']));
+      for (const [k, col] of [['app', 'app_id'], ['cashier', 'user_id'], ['number', 'number']]) if (q(k)) order(`o.${col}=?`, num(k, 1));
+      if (q('min')) order('o.total>=?', num('min'));
+      if (q('max')) order('o.total<=?', num('max'));
+      if (q('discounted')) order('o.discount>0');
+      if (q('weekday')) order("CAST(strftime('%w',o.day) AS INTEGER)=?", num('weekday', 0, 6));
+      const h1 = num('hour_from', 0, 23), h2 = num('hour_to', 0, 24);
+      if (h1 != null && h2 != null && h1 >= h2) order(`(${HOUR}>=? OR ${HOUR}<?)`, h1, h2); // through midnight
+      else { if (h1 != null) order(`${HOUR}>=?`, h1); if (h2 != null) order(`${HOUR}<?`, h2); }
+      if (q('product')) { const ids = list(q('product').split(',').map(Number), 1, 500).map(x => int(x)); item(`i.product_id IN (${ids.map(() => '?')})`, ...ids); }
+      if (q('category')) item('i.product_id IN (SELECT id FROM products WHERE category_id=?)', num('category', 1));
+      if (q('topping')) item("EXISTS(SELECT 1 FROM json_each(i.toppings) WHERE value->>'id'=?)", num('topping', 1));
+      const lines = `FROM order_items i JOIN orders o ON o.id=i.order_id WHERE ${[...wo, ...wi].join(' AND ')}`, a = [...ao, ...ai];
+      const sums = 'SUM(i.qty) AS qty, SUM(i.total*1.0*(o.subtotal-o.discount)/MAX(o.subtotal,1)) AS net, COUNT(DISTINCT o.id) AS orders', by = (k, sort) => all(`SELECT ${k}, ${sums} ${lines} GROUP BY 1 ORDER BY ${sort}`, ...a);
+      const orders = `FROM orders o WHERE o.id IN (SELECT o.id ${lines})`;
+      return {
+        totals: { ...get(`SELECT COALESCE(SUM(i.qty),0) AS qty, COALESCE(SUM(i.total*1.0*(o.subtotal-o.discount)/MAX(o.subtotal,1)),0) AS net ${lines}`, ...a), ...get(`SELECT COUNT(*) AS orders, COALESCE(SUM(total),0) AS total, COALESCE(SUM(discount),0) AS discount ${orders}`, ...a) },
+        sold: all(`SELECT o.branch_id, i.product_id, i.size_en, MAX(i.size_ar) AS size_ar, SUM(i.total) AS total, ${sums} ${lines} GROUP BY o.branch_id, i.product_id, i.size_en`, ...a),
+        branches: by('o.branch_id', 'net DESC'), days: by('o.day', '1'), hours: by(`${HOUR} AS hour`, '1'), payments: by('o.payment', 'net DESC'),
+        invoices: all(`SELECT o.* ${orders} ORDER BY o.id DESC LIMIT ?`, ...a, num('limit', 0, 100) ?? 100).map(orderDetail),
+        people: all(`SELECT DISTINCT u.id, u.name FROM orders o JOIN users u ON u.id=o.user_id WHERE ${wo[0]} ORDER BY u.name`, ...f.args),
+        past: get(`SELECT COALESCE(SUM(sales),0) AS v FROM history WHERE ${f.sql} AND day BETWEEN ? AND ?`, ...f.args, ...days).v
+      };
+    }],
+    'POST /api/assistant': [MANAGE, (c, b) => ask(c.user, { id: text(b.id ?? '', 60, false), question: text(b.question, 1000), view: b.branch_id ? bothNames(exists('branches', branchFor(c, b.branch_id))) : c.user.role === 'owner' ? '' : bothNames(exists('branches', c.user.branch_id)) }, c.signal), 'async'],
 
     // ---- administration (owner) ----
     'POST /api/branches': [OWNER, (c, b) => {
@@ -948,6 +1009,15 @@ export function createApp({ file = ':memory:', secure = false, setupCode = rando
       return { ok: true };
     }]
   };
+
+  // Claude reads through the same routes, with the same limits, as the person who asks.
+  const bothNames = x => (x.name_ar === x.name_en ? x.name_en : `${x.name_ar} / ${x.name_en}`);
+  const ask = createAssistant({
+    key: aiKey, url: aiUrl,
+    read: (user, path, params) => routes['GET /api/' + path][1]({ user, query: new URLSearchParams(Object.entries(params).filter(([, v]) => v != null).map(([k, v]) => [k, String(v)])) }),
+    lists: user => Object.fromEntries(['branches', 'categories', 'products', 'toppings', 'apps', 'ingredients'].map(k => [k, all(`SELECT * FROM ${k}`).filter(x => k !== 'branches' || user.role === 'owner' || x.id === user.branch_id).filter(x => x.options !== 'prep').map(x => ({ id: x.id, name: x.name_ar ?? x.name, name_en: x.name_en, category_id: x.category_id, active: x.active }))])),
+    now: () => { const s = settings(); return { today: today(), shop: s.shop_name, currency: s.currency, text: `${new Date().toLocaleString('en-GB', { timeZone: s.timezone, weekday: 'long', hour: '2-digit', minute: '2-digit' })}, working day ${today()}` }; }
+  });
 
   // At most 10 tries per 15 minutes for each address and account, and 50 for an account from all addresses: behind a proxy the address can be faked.
   function throttle(c, name) {
@@ -1036,20 +1106,25 @@ export function createApp({ file = ':memory:', secure = false, setupCode = rando
       if (route[0] && !c.user) fail('login_required', 401);
       if (route[0] && !route[0].includes(c.user.role)) fail('forbidden', 403);
       // Handlers are synchronous, so each write is one uninterrupted transaction.
-      if (b) {
+      if (route[2] === 'async') {
+        const gone = new AbortController(); // a closed page stops the question
+        res.on('close', () => { if (!res.writableFinished) gone.abort(); });
+        c.signal = gone.signal; out = await route[1](c, b);
+      } else if (b) {
         db.exec('BEGIN IMMEDIATE');
         try { out = route[1](c, b); db.exec('COMMIT'); } catch (e) { db.exec('ROLLBACK'); throw e; }
       } else out = route[1](c);
     } catch (e) {
-      if (!(e instanceof ApiError)) console.error(e);
-      status = e instanceof ApiError ? e.status : 500;
-      out = { error: e instanceof ApiError ? e.message : 'server_error' };
+      const known = e instanceof ApiError || e.ai;
+      if (!known) console.error(e);
+      status = known ? e.status : 500;
+      out = { error: known ? e.message : 'server_error' };
     }
     send(status, out, Buffer.isBuffer(out) ? c.headers || { 'content-type': 'application/octet-stream', 'content-disposition': `attachment; filename="tlab-${today()}.db"` } : c.cookie && status === 200 ? { 'set-cookie': c.cookie } : {});
   }
 
   const TYPES = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml', '.woff2': 'font/woff2' };
-  const FILES = new Set(['index.html', 'app.js', 'offers.js', 'i18n.js', 'icons.js', 'style.css', 'icon.svg', 'rubik-arabic.woff2', 'rubik-latin.woff2']);
+  const FILES = new Set(['index.html', 'app.js', 'offers.js', 'assistant.js', 'sounds.js', 'i18n.js', 'icons.js', 'style.css', 'icon.svg', 'rubik-arabic.woff2', 'rubik-latin.woff2']);
   const server = http.createServer(async (req, res) => {
     try {
       res.setHeader('x-content-type-options', 'nosniff');
@@ -1088,7 +1163,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const copy = () => { try { dailyBackup(file); } catch (e) { console.error('The daily backup failed:', e.message); } };
   copy(); // before a new version changes anything
   setInterval(copy, 3600e3).unref();
-  const app = createApp({ file, secure: process.env.HTTPS === '1', ...(process.env.SETUP_CODE && { setupCode: process.env.SETUP_CODE.trim() }) });
+  const app = createApp({ file, secure: process.env.HTTPS === '1', ...(process.env.SETUP_CODE && { setupCode: process.env.SETUP_CODE.trim() }), aiKey: process.env.ANTHROPIC_API_KEY?.trim() });
   // Finish what is running, then put everything in the one database file.
   let closing = false;
   const stop = () => {
